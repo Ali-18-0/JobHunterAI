@@ -1,0 +1,326 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    background-color: #090d16;
+    color: #e2e8f0;
+    color-scheme: dark;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+  select,
+  textarea {
+    color: #f1f5f9 !important;
+    background-color: #0b1220 !important;
+    border-color: rgba(148, 163, 184, 0.22);
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"])::placeholder,
+  textarea::placeholder {
+    color: #64748b !important;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):disabled,
+  select:disabled,
+  textarea:disabled {
+    background-color: #0f172a !important;
+    color: #64748b !important;
+    border-color: rgba(148, 163, 184, 0.12) !important;
+  }
+
+  select option {
+    background-color: #0f172a;
+    color: #f1f5f9;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #1e293b #090d16;
+  }
+}
+
+/* Unified Dark Theme Surface & Typography Harmonizer for Workspace + Auth */
+.jh-dark {
+  background-color: #090d16;
+  color: #e2e8f0;
+}
+
+.jh-dark .bg-white,
+.jh-dark .bg-white\/90,
+.jh-dark .bg-white\/80,
+.jh-dark .bg-white\/70,
+.jh-dark .bg-white\/60 {
+  background-color: #111827 !important;
+}
+
+.jh-dark .bg-slate-50,
+.jh-dark .bg-slate-50\/80,
+.jh-dark .bg-slate-50\/70,
+.jh-dark .bg-slate-50\/60 {
+  background-color: #0d1422 !important;
+}
+
+.jh-dark .bg-slate-100,
+.jh-dark .bg-slate-100\/90,
+.jh-dark .bg-slate-100\/80,
+.jh-dark .bg-slate-100\/75,
+.jh-dark .bg-slate-100\/70 {
+  background-color: #131c2e !important;
+}
+
+.jh-dark .bg-slate-200,
+.jh-dark .bg-slate-200\/85,
+.jh-dark .bg-slate-200\/80,
+.jh-dark .bg-slate-200\/70 {
+  background-color: #1e293b !important;
+}
+
+/* Subtle tinted dark containers & badges */
+.jh-dark .bg-indigo-50,
+.jh-dark .bg-indigo-50\/40,
+.jh-dark .bg-indigo-50\/60,
+.jh-dark .bg-indigo-50\/70,
+.jh-dark .bg-indigo-100 {
+  background-color: rgba(99, 102, 241, 0.13) !important;
+}
+
+.jh-dark .bg-emerald-50,
+.jh-dark .bg-emerald-50\/30,
+.jh-dark .bg-emerald-50\/40,
+.jh-dark .bg-emerald-50\/60,
+.jh-dark .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.13) !important;
+}
+
+.jh-dark .bg-violet-50,
+.jh-dark .bg-violet-50\/50,
+.jh-dark .bg-violet-100,
+.jh-dark .bg-purple-50,
+.jh-dark .bg-purple-50\/80,
+.jh-dark .bg-purple-100 {
+  background-color: rgba(139, 92, 246, 0.14) !important;
+}
+
+.jh-dark .bg-sky-50,
+.jh-dark .bg-sky-100,
+.jh-dark .bg-cyan-50,
+.jh-dark .bg-cyan-100,
+.jh-dark .bg-teal-50 {
+  background-color: rgba(14, 165, 233, 0.13) !important;
+}
+
+.jh-dark .bg-amber-50,
+.jh-dark .bg-amber-50\/30,
+.jh-dark .bg-amber-100 {
+  background-color: rgba(245, 158, 11, 0.14) !important;
+}
+
+.jh-dark .bg-rose-50,
+.jh-dark .bg-rose-50\/30,
+.jh-dark .bg-rose-100 {
+  background-color: rgba(244, 63, 94, 0.14) !important;
+}
+
+/* Crisp dark borders */
+.jh-dark .border-slate-200,
+.jh-dark .border-slate-200\/90,
+.jh-dark .border-slate-200\/80,
+.jh-dark .border-slate-300,
+.jh-dark .border-slate-300\/70 {
+  border-color: rgba(148, 163, 184, 0.17) !important;
+}
+
+.jh-dark .border-indigo-100,
+.jh-dark .border-indigo-200,
+.jh-dark .border-indigo-200\/80,
+.jh-dark .border-indigo-300 {
+  border-color: rgba(99, 102, 241, 0.32) !important;
+}
+
+.jh-dark .border-emerald-200,
+.jh-dark .border-emerald-200\/80,
+.jh-dark .border-emerald-200\/90 {
+  border-color: rgba(16, 185, 129, 0.32) !important;
+}
+
+.jh-dark .border-violet-200,
+.jh-dark .border-violet-200\/90,
+.jh-dark .border-purple-200 {
+  border-color: rgba(139, 92, 246, 0.34) !important;
+}
+
+.jh-dark .border-sky-200,
+.jh-dark .border-cyan-200,
+.jh-dark .border-cyan-200\/90,
+.jh-dark .border-teal-200 {
+  border-color: rgba(14, 165, 233, 0.32) !important;
+}
+
+.jh-dark .border-amber-200,
+.jh-dark .border-amber-200\/90,
+.jh-dark .border-amber-300 {
+  border-color: rgba(245, 158, 11, 0.34) !important;
+}
+
+.jh-dark .border-rose-200,
+.jh-dark .border-rose-400 {
+  border-color: rgba(244, 63, 94, 0.42) !important;
+}
+
+/* High-contrast readable dark typography */
+.jh-dark .text-slate-900 {
+  color: #f8fafc !important;
+}
+
+.jh-dark .text-slate-800 {
+  color: #e2e8f0 !important;
+}
+
+.jh-dark .text-slate-700 {
+  color: #cbd5e1 !important;
+}
+
+.jh-dark .text-slate-600 {
+  color: #94a3b8 !important;
+}
+
+.jh-dark .text-slate-500 {
+  color: #94a3b8 !important;
+}
+
+.jh-dark .text-indigo-700,
+.jh-dark .text-indigo-800,
+.jh-dark .text-indigo-900 {
+  color: #a5b4fc !important;
+}
+
+.jh-dark .text-violet-700,
+.jh-dark .text-violet-800,
+.jh-dark .text-violet-900,
+.jh-dark .text-purple-700,
+.jh-dark .text-purple-800 {
+  color: #c4b5fd !important;
+}
+
+.jh-dark .text-emerald-700,
+.jh-dark .text-emerald-800 {
+  color: #6ee7b7 !important;
+}
+
+.jh-dark .text-sky-700,
+.jh-dark .text-sky-800,
+.jh-dark .text-cyan-800,
+.jh-dark .text-teal-800 {
+  color: #7dd3fc !important;
+}
+
+.jh-dark .text-amber-700,
+.jh-dark .text-amber-800,
+.jh-dark .text-amber-900,
+.jh-dark .text-amber-950 {
+  color: #fde68a !important;
+}
+
+.jh-dark .text-rose-600,
+.jh-dark .text-rose-700 {
+  color: #fda4af !important;
+}
+
+/* Hover refinements */
+.jh-dark .hover\:bg-slate-50:hover,
+.jh-dark .hover\:bg-slate-50\/80:hover,
+.jh-dark .hover\:bg-slate-100:hover,
+.jh-dark .hover\:bg-white\/60:hover {
+  background-color: #1e293b !important;
+}
+
+@keyframes saveGradientFlow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes saveSheenSweep {
+  0% {
+    transform: translateX(-140%) skewX(-20deg);
+  }
+  100% {
+    transform: translateX(240%) skewX(-20deg);
+  }
+}
+
+.save-gradient-btn {
+  position: relative;
+  overflow: hidden;
+  background-image: linear-gradient(125deg, #7c3aed, #ec4899, #ef4444, #10b981, #7c3aed);
+  background-size: 260% 260%;
+  animation: saveGradientFlow 8s ease infinite;
+  box-shadow: 0 10px 26px -6px rgba(124, 58, 237, 0.48), 0 6px 14px -6px rgba(236, 72, 153, 0.35);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease, filter 180ms ease;
+}
+
+.save-gradient-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.36), transparent);
+  transform: translateX(-140%) skewX(-20deg);
+  pointer-events: none;
+}
+
+.save-gradient-btn:hover:not(:disabled) {
+  transform: translateY(-2px) scale(1.02);
+  box-shadow: 0 14px 32px -6px rgba(236, 72, 153, 0.55), 0 8px 18px -4px rgba(16, 185, 129, 0.38);
+  filter: brightness(1.04);
+}
+
+.save-gradient-btn:hover:not(:disabled)::after,
+.jh-dark .save-gradient-btn:active:not(:disabled)::after,
+.save-gradient-btn:active:not(:disabled)::after {
+  animation: saveSheenSweep 650ms ease-out;
+}
+
+.save-gradient-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.96);
+  filter: brightness(0.98);
+}
+
+/* Smooth GPU-friendly Job Card Scroll-Reveal */
+.job-reveal-card {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+  transition:
+    opacity 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity, transform;
+}
+
+.job-reveal-card.is-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  will-change: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .job-reveal-card {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+  .save-gradient-btn {
+    animation: none;
+    transition: none;
+  }
+  .save-gradient-btn:hover:not(:disabled)::after,
+  .save-gradient-btn:active:not(:disabled)::after {
+    animation: none;
+  }
+}

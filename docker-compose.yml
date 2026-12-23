@@ -1,0 +1,49 @@
+# JobHunter AI — 24/7 Single-Server Production Stack (Oracle Cloud Ubuntu VPS)
+# Runs FastAPI backend (single worker) + lightweight Baileys WhatsApp microservice.
+
+services:
+  whatsapp-service:
+    build:
+      context: ./whatsapp-service
+      dockerfile: Dockerfile
+    container_name: jobhunter-whatsapp
+    restart: unless-stopped
+    env_file:
+      - ./whatsapp-service/.env
+    environment:
+      - WHATSAPP_SERVICE_PORT=3001
+    # Internal-only port on the private Docker network (not exposed publicly)
+    expose:
+      - "3001"
+    volumes:
+      # Persist Baileys WhatsApp session so restarts never require QR re-scan
+      - ./whatsapp-service/auth_info:/app/auth_info
+    networks:
+      - jobhunter-net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: jobhunter-backend
+    restart: unless-stopped
+    depends_on:
+      - whatsapp-service
+    env_file:
+      - ./backend/.env
+    environment:
+      # Route backend -> WhatsApp gateway over Docker internal DNS
+      - WHATSAPP_SERVICE_URL=http://whatsapp-service:3001
+    ports:
+      - "8000:8000"
+    volumes:
+      # Persist uploaded CVs across container rebuilds
+      - ./backend/uploads:/app/uploads
+      # Persist SQLite fallback database if DATABASE_URL uses sqlite:///./data/jobs.db
+      - ./backend/data:/app/data
+    networks:
+      - jobhunter-net
+
+networks:
+  jobhunter-net:
+    driver: bridge

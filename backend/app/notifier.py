@@ -1,0 +1,314 @@
+import asyncio
+import os
+import random
+import re
+import smtplib
+import time
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.utils import formataddr
+import httpx
+
+_WHATSAPP_SEND_LOCK: asyncio.Lock | None = None
+_LAST_WHATSAPP_SEND_TS: float = 0.0
+
+
+def normalize_whatsapp_number(raw: str | None) -> str:
+    """Normalize a WhatsApp phone number to digits with country code (e.g. 03001234567 -> 923001234567)."""
+    if not raw:
+        return ""
+    digits = re.sub(r"\D", "", str(raw))
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) == 11 and digits.startswith("03"):
+        digits = "92" + digits[1:]
+    if 10 <= len(digits) <= 15:
+        return digits
+    return ""
+
+
+def _format_date_ymd(raw: str | None) -> str:
+    """Format ISO-like date/datetime strings as YYYY-MM-DD (stripping T...Z / time suffixes)."""
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})(?:[T\s].*)?$", s)
+    if m:
+        return m.group(1)
+    return s
+
+
+def _should_send_boundary_note() -> bool:
+    val = os.getenv("WHATSAPP_DIGEST_BOUNDARY_NOTE", "true").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def _clean_snippet(text: str | None, max_len: int = 200) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"<[^>]+>", " ", str(text))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+
+def _format_whatsapp_job_card(idx: int, job) -> str:
+    title = (getattr(job, "title", "") or "Untitled Role").strip()
+    company = (getattr(job, "company", "") or "Company").strip()
+    score = int(round(float(getattr(job, "match_score", 0) or 0)))
+    url = (getattr(job, "apply_url", "") or "").strip()
+
+    lines = [
+        "────────────────────",
+        f"*{idx}. {title}*",
+        f"Company: {company} | Match: {score}%",
+    ]
+    if url:
+        # Keep the full raw job URL un-truncated
+        lines.append(f"Link: {url}")
+
+    # Concise stored metadata lines (omit missing fields cleanly)
+    loc = (getattr(job, "location", "") or "").strip()
+    work_mode = (getattr(job, "work_mode", "") or "").strip()
+    job_type = (getattr(job, "job_type", "") or "").strip()
+    loc_parts = []
+    if loc:
+        loc_parts.append(loc)
+    mode_bits = [b for b in (work_mode, job_type) if b and b.lower() not in ("unknown", "unspecified")]
+    if mode_bits:
+        loc_parts.append(f"({' • '.join(mode_bits)})" if loc else " • ".join(mode_bits))
+    if loc_parts:
+        lines.append(f"Location: {' '.join(loc_parts)}")
+
+    source = (getattr(job, "source", "") or "").strip().replace("_", " ").title()
+    posted_at = _format_date_ymd(getattr(job, "posted_at", None))
+    deadline = _format_date_ymd(getattr(job, "deadline", None))
+    meta_bits = []
+    if source:
+        meta_bits.append(f"Source: {source}")
+    if posted_at:
+        meta_bits.append(f"Posted: {posted_at}")
+    if deadline:
+        meta_bits.append(f"Due: {deadline}")
+    if meta_bits:
+        lines.append(" | ".join(meta_bits))
+
+    summary = _clean_snippet(getattr(job, "description", None), max_len=200) or _clean_snippet(
+        getattr(job, "match_reason", None), max_len=180
+    )
+    if summary:
+        lines.append(f"Summary: {summary}")
+
+    return "\n".join(lines)
+
+
+def build_whatsapp_digest_chunks(
+    matched_jobs,
+    recipient_name: str | None = None,
+    max_chars: int = 3500,
+) -> list[str]:
+    """Build clean email-style WhatsApp digest message(s): single message first, else split cleanly between job cards."""
+    if not matched_jobs:
+        return []
+
+    display_name = (recipient_name or "").strip() or "Admin"
+    total = len(matched_jobs)
+    plural = "job" if total == 1 else "jobs"
+    header = (
+        f"Dear {display_name},\n\n"
+        f"*JobHunter AI — Matched Jobs Digest*\n"
+        f"{total} new matched {plural} found for your profile."
+    )
+    footer = (
+        "────────────────────\n"
+        "For more information, visit your application — log in to your JobHunter AI account "
+        "to review full details and track applications."
+    )
+
+    cards = [_format_whatsapp_job_card(i, job) for i, job in enumerate(matched_jobs, start=1)]
+
+    # Single-message first: if the entire digest fits within max_chars, send as one message
+    single_msg = f"{header}\n\n" + "\n\n".join(cards) + f"\n\n{footer}"
+    if len(single_msg) <= max_chars:
+        return [single_msg.strip()]
+
+    # Otherwise split ONLY between complete job cards (never mid-card or mid-URL)
+    groups: list[list[str]] = []
+    current_group: list[str] = []
+    first_budget = max(800, max_chars - len(header) - 40)
+    next_budget = max(800, max_chars - 120 - len(footer) - 20)
+    current_len = 0
+
+    for card in cards:
+        budget = first_budget if not groups else next_budget
+        add_len = len(card) + (2 if current_group else 0)
+        if current_group and (current_len + add_len > budget):
+            groups.append(current_group)
+            current_group = [card]
+            current_len = len(card)
+        else:
+            current_group.append(card)
+            current_len += add_len
+    if current_group:
+        groups.append(current_group)
+
+    total_parts = len(groups)
+    messages: list[str] = []
+    for idx, group in enumerate(groups, start=1):
+        body = "\n\n".join(group)
+        if idx == 1:
+            part_header = header if total_parts == 1 else f"{header}\n(Part 1/{total_parts})"
+        else:
+            part_header = f"*JobHunter AI — Matched Jobs Digest (Part {idx}/{total_parts})*"
+
+        if idx == total_parts:
+            messages.append(f"{part_header}\n\n{body}\n\n{footer}".strip())
+        else:
+            messages.append(f"{part_header}\n\n{body}".strip())
+
+    return messages
+
+
+def build_whatsapp_digest(
+    matched_jobs,
+    recipient_name: str | None = None,
+    max_items: int | None = None,
+) -> str:
+    """Build a single structured email-style WhatsApp digest string."""
+    subset = list(matched_jobs[:max_items]) if max_items else list(matched_jobs)
+    chunks = build_whatsapp_digest_chunks(subset, recipient_name=recipient_name, max_chars=100000)
+    return chunks[0] if chunks else ""
+
+
+async def send_whatsapp_digest(
+    whatsapp_number: str | None,
+    matched_jobs,
+    recipient_name: str | None = None,
+) -> bool:
+    """Send structured WhatsApp digest via the local Baileys gateway with 5-10s pacing between recipients."""
+    global _WHATSAPP_SEND_LOCK, _LAST_WHATSAPP_SEND_TS
+
+    if not matched_jobs:
+        return False
+
+    digits = normalize_whatsapp_number(whatsapp_number)
+    if not digits:
+        return False
+
+    api_key = os.getenv("WHATSAPP_SERVICE_API_KEY", "").strip()
+    if not api_key:
+        print("[WHATSAPP ALERT] WHATSAPP_SERVICE_API_KEY not configured; skipping WhatsApp digest.")
+        return False
+
+    base_url = os.getenv("WHATSAPP_SERVICE_URL", "http://127.0.0.1:3001").strip().rstrip("/")
+    chunks = build_whatsapp_digest_chunks(matched_jobs, recipient_name=recipient_name)
+    if not chunks:
+        return False
+
+    if _WHATSAPP_SEND_LOCK is None:
+        _WHATSAPP_SEND_LOCK = asyncio.Lock()
+
+    try:
+        async with _WHATSAPP_SEND_LOCK:
+            now_mono = time.monotonic()
+            if _LAST_WHATSAPP_SEND_TS > 0:
+                target_gap = random.uniform(5.0, 10.0)
+                elapsed = now_mono - _LAST_WHATSAPP_SEND_TS
+                if elapsed < target_gap:
+                    await asyncio.sleep(target_gap - elapsed)
+
+            all_ok = True
+            any_sent = False
+            async with httpx.AsyncClient(timeout=15) as client:
+                for i, message in enumerate(chunks):
+                    if i > 0:
+                        await asyncio.sleep(1.0)
+                    resp = await client.post(
+                        f"{base_url}/send",
+                        headers={"x-api-key": api_key},
+                        json={"to": digits, "message": message},
+                    )
+                    if resp.status_code == 200:
+                        any_sent = True
+                    else:
+                        all_ok = False
+                        print(
+                            f"[WHATSAPP ALERT WARNING] Gateway returned HTTP {resp.status_code} "
+                            f"(chunk {i + 1}/{len(chunks)}): {resp.text[:200]}"
+                        )
+
+                if any_sent:
+                    if _should_send_boundary_note():
+                        try:
+                            await asyncio.sleep(1.0)
+                            boundary_resp = await client.post(
+                                f"{base_url}/send",
+                                headers={"x-api-key": api_key},
+                                json={"to": digits, "message": "A new message will be sent after this."},
+                            )
+                            if boundary_resp.status_code != 200:
+                                print(
+                                    f"[WHATSAPP ALERT WARNING] End-of-scan boundary note failed "
+                                    f"(HTTP {boundary_resp.status_code}): {boundary_resp.text[:200]}"
+                                )
+                        except Exception as b_err:
+                            print(f"[WHATSAPP ALERT WARNING] Failed to send end-of-scan boundary note: {b_err}")
+                    else:
+                        print("[WHATSAPP ALERT] End-of-scan boundary note skipped (WHATSAPP_DIGEST_BOUNDARY_NOTE=false).")
+
+            _LAST_WHATSAPP_SEND_TS = time.monotonic()
+            return all_ok
+    except Exception as exc:
+        print(f"[WHATSAPP ALERT WARNING] Failed to reach WhatsApp gateway: {exc}")
+        return False
+
+
+async def send_telegram_message(bot_token: str, chat_id: str, text: str) -> bool:
+    if not bot_token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{bot_token.strip()}/sendMessage"
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(
+                url,
+                json={"chat_id": chat_id.strip(), "text": text, "parse_mode": "HTML"}
+            )
+            return resp.status_code == 200
+    except Exception as e:
+        print(f"[TELEGRAM ERROR] {e}")
+        return False
+
+
+def send_email_alert(
+    smtp_email: str,
+    app_password: str,
+    recipients_str: str,
+    subject: str,
+    html_body: str,
+    sender_name: str = "JobHunter AI"
+) -> bool:
+    if not smtp_email or not app_password or not recipients_str:
+        return False
+    recipients = [r.strip() for r in recipients_str.split(",") if r.strip()]
+    if not recipients:
+        return False
+
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = formataddr((sender_name, smtp_email.strip()))
+        msg["To"] = ", ".join(recipients)
+        msg.attach(MIMEText(html_body, "html"))
+
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
+            server.login(smtp_email.strip(), app_password.replace(" ", "").strip())
+            server.sendmail(smtp_email.strip(), recipients, msg.as_string())
+        return True
+    except Exception as e:
+        print(f"[SMTP SEND ERROR] {e}")
+        return False

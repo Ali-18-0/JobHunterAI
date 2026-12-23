@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+backend/.env
+whatsapp-service/.env
+mobile-app/.env
+frontend/.env
+*.db
+node_modules/
+dist/
+.DS_Store
+
+# WhatsApp session & uploaded CVs (never commit)
+whatsapp-service/auth_info/
+backend/uploads/
