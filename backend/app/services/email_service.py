@@ -1,29 +1,24 @@
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from ..models import Job
+from ..notifier import send_email_alert as _shared_send_email_alert
 
-def send_email_alert(smtp_email: str, app_password: str, recipients_str: str, subject: str, html_body: str) -> bool:
-    if not smtp_email or not app_password or not recipients_str:
-        return False
 
-    recipients = [e.strip() for e in recipients_str.split(",") if "@" in e.strip()]
-    if not recipients:
-        return False
-
-    try:
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = subject
-        msg["From"] = f"JobHunter AI <{smtp_email}>"
-        msg["To"] = ", ".join(recipients)
-        msg.attach(MIMEText(html_body, "html"))
-
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
-            server.login(smtp_email.strip(), app_password.strip())
-            server.sendmail(smtp_email.strip(), recipients, msg.as_string())
-        return True
-    except Exception:
-        return False
+def send_email_alert(
+    smtp_email: str = "",
+    app_password: str = "",
+    recipients_str: str = "",
+    subject: str = "",
+    html_body: str = "",
+    sender_name: str = "JobHunter AI",
+) -> bool:
+    """Delegate to the unified Brevo-first email sender in app.notifier."""
+    return _shared_send_email_alert(
+        smtp_email=smtp_email,
+        app_password=app_password,
+        recipients_str=recipients_str,
+        subject=subject,
+        html_body=html_body,
+        sender_name=sender_name,
+    )
 
 def format_jobs_email_html(jobs: list[Job]) -> str:
     cards = ""

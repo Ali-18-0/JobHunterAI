@@ -284,20 +284,61 @@ async def send_telegram_message(bot_token: str, chat_id: str, text: str) -> bool
         return False
 
 
-def send_email_alert(
-    smtp_email: str,
-    app_password: str,
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+
+
+def is_brevo_configured() -> bool:
+    return bool(
+        (os.getenv("BREVO_API_KEY") or "").strip()
+        and (os.getenv("BREVO_SENDER_EMAIL") or "").strip()
+    )
+
+
+def _parse_recipients(recipients_str: str) -> list[str]:
+    if not recipients_str:
+        return []
+    return [r.strip() for r in str(recipients_str).split(",") if "@" in r.strip()]
+
+
+def _build_brevo_request(
     recipients_str: str,
     subject: str,
     html_body: str,
-    sender_name: str = "JobHunter AI"
-) -> bool:
-    if not smtp_email or not app_password or not recipients_str:
-        return False
-    recipients = [r.strip() for r in recipients_str.split(",") if r.strip()]
-    if not recipients:
-        return False
+    sender_name: str = "",
+    fallback_sender_email: str = "",
+):
+    api_key = (os.getenv("BREVO_API_KEY") or "").strip()
+    sender_email = (os.getenv("BREVO_SENDER_EMAIL") or "").strip() or (fallback_sender_email or "").strip()
+    default_name = (os.getenv("BREVO_SENDER_NAME") or "JobHunter AI").strip() or "JobHunter AI"
+    resolved_name = (sender_name or "").strip() or default_name
+    recipients = _parse_recipients(recipients_str)
+    if not api_key or not sender_email or not recipients:
+        return None, None
 
+    headers = {
+        "api-key": api_key,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    payload = {
+        "sender": {"name": resolved_name, "email": sender_email},
+        "to": [{"email": addr} for addr in recipients],
+        "subject": subject,
+        "htmlContent": html_body,
+    }
+    return headers, payload
+
+
+def _send_legacy_smtp(
+    smtp_email: str,
+    app_password: str,
+    recipients: list[str],
+    subject: str,
+    html_body: str,
+    sender_name: str = "JobHunter AI",
+) -> bool:
+    if not smtp_email or not app_password or not recipients:
+        return False
     try:
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
@@ -310,5 +351,109 @@ def send_email_alert(
             server.sendmail(smtp_email.strip(), recipients, msg.as_string())
         return True
     except Exception as e:
-        print(f"[SMTP SEND ERROR] {e}")
+        print(f"[SMTP SEND ERROR] {e}", flush=True)
         return False
+
+
+def send_email_alert(
+    smtp_email: str = "",
+    app_password: str = "",
+    recipients_str: str = "",
+    subject: str = "",
+    html_body: str = "",
+    sender_name: str = "JobHunter AI",
+) -> bool:
+    """Sync transactional email sender: uses Brevo HTTPS REST API via httpx when configured,
+    falling back to legacy SMTP only if BREVO_API_KEY is not set."""
+    recipients = _parse_recipients(recipients_str)
+    if not recipients:
+        return False
+
+    if (os.getenv("BREVO_API_KEY") or "").strip():
+        headers, payload = _build_brevo_request(
+            recipients_str=recipients_str,
+            subject=subject,
+            html_body=html_body,
+            sender_name=sender_name,
+            fallback_sender_email=smtp_email,
+        )
+        if not headers or not payload:
+            print(
+                "[BREVO SEND ERROR] BREVO_API_KEY is set, but BREVO_SENDER_EMAIL is missing.",
+                flush=True,
+            )
+            return False
+        try:
+            with httpx.Client(timeout=15) as client:
+                resp = client.post(BREVO_API_URL, headers=headers, json=payload)
+            if 200 <= resp.status_code < 300:
+                return True
+            print(
+                f"[BREVO SEND ERROR] HTTP {resp.status_code}: {resp.text[:300]}",
+                flush=True,
+            )
+            return False
+        except Exception as e:
+            print(f"[BREVO SEND ERROR] {type(e).__name__}: {e}", flush=True)
+            return False
+
+    return _send_legacy_smtp(
+        smtp_email=smtp_email,
+        app_password=app_password,
+        recipients=recipients,
+        subject=subject,
+        html_body=html_body,
+        sender_name=sender_name,
+    )
+
+
+async def send_email_alert_async(
+    smtp_email: str = "",
+    app_password: str = "",
+    recipients_str: str = "",
+    subject: str = "",
+    html_body: str = "",
+    sender_name: str = "JobHunter AI",
+) -> bool:
+    """Async transactional email sender using httpx.AsyncClient for non-blocking FastAPI routes."""
+    recipients = _parse_recipients(recipients_str)
+    if not recipients:
+        return False
+
+    if (os.getenv("BREVO_API_KEY") or "").strip():
+        headers, payload = _build_brevo_request(
+            recipients_str=recipients_str,
+            subject=subject,
+            html_body=html_body,
+            sender_name=sender_name,
+            fallback_sender_email=smtp_email,
+        )
+        if not headers or not payload:
+            print(
+                "[BREVO SEND ERROR] BREVO_API_KEY is set, but BREVO_SENDER_EMAIL is missing.",
+                flush=True,
+            )
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.post(BREVO_API_URL, headers=headers, json=payload)
+            if 200 <= resp.status_code < 300:
+                return True
+            print(
+                f"[BREVO SEND ERROR] HTTP {resp.status_code}: {resp.text[:300]}",
+                flush=True,
+            )
+            return False
+        except Exception as e:
+            print(f"[BREVO SEND ERROR] {type(e).__name__}: {e}", flush=True)
+            return False
+
+    return await asyncio.to_thread(
+        _send_legacy_smtp,
+        smtp_email,
+        app_password,
+        recipients,
+        subject,
+        html_body,
+        sender_name,
+    )

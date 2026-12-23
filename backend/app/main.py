@@ -41,7 +41,13 @@ from .cv_parser import extract_text_from_file, analyze_cv_with_ai
 from . import agent as _agent_module
 from .agent import run_agent_for_user
 from .ai_web_search import test_search_api_key
-from .notifier import send_telegram_message, send_email_alert, normalize_whatsapp_number
+from .notifier import (
+    send_telegram_message,
+    send_email_alert,
+    send_email_alert_async,
+    is_brevo_configured,
+    normalize_whatsapp_number,
+)
 from .llm_service import test_llm_connection
 from .cover_letter_service import generate_tailored_application
 
@@ -451,14 +457,14 @@ def _generate_otp_code() -> str:
 
 
 def _should_log_otps() -> bool:
+    debug_flag = os.getenv("DEBUG_LOG_OTPS", "").strip().lower()
+    if debug_flag in ("1", "true", "yes", "on"):
+        return True
+    if debug_flag in ("0", "false", "no", "off"):
+        return False
     env_val = os.getenv("ENV", "development").strip().lower()
     if env_val == "production":
         return False
-    debug_flag = os.getenv("DEBUG_LOG_OTPS", "").strip().lower()
-    if debug_flag in ("0", "false", "no", "off"):
-        return False
-    if debug_flag in ("1", "true", "yes", "on"):
-        return True
     return True
 
 
@@ -531,44 +537,149 @@ def ensure_default_admin():
 ensure_default_admin()
 
 
+def _build_otp_html(
+    otp_code: str,
+    purpose_title: str,
+    purpose_desc: str,
+    expiry_minutes: int = 5,
+    accent_color: str = "#4f46e5",
+    badge_bg: str = "#eef2ff",
+    badge_fg: str = "#3730a3",
+) -> str:
+    return f"""
+    <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 10px;">
+        <h2 style="color: {accent_color};">{purpose_title}</h2>
+        <p>{purpose_desc}</p>
+        <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; padding: 12px 20px; background: {badge_bg}; color: {badge_fg}; display: inline-block; border-radius: 8px; margin: 10px 0;">
+            {otp_code}
+        </div>
+        <p style="color: #64748b; font-size: 12px;">This verification code expires in {expiry_minutes} minutes.</p>
+    </div>
+    """
+
+
+def _resolve_system_email_fallback_creds(db: Session) -> tuple[str, str]:
+    """Resolve fallback DB Admin SMTP credentials only when Brevo is not configured."""
+    if is_brevo_configured():
+        return "", ""
+    admin_user = db.query(User).filter(User.role == "admin").first()
+    cfg = db.query(AppSettings).filter(AppSettings.user_id == admin_user.id).first() if admin_user else None
+    if cfg and cfg.smtp_email and cfg.smtp_app_password:
+        return cfg.smtp_email.strip(), cfg.smtp_app_password.replace(" ", "").strip()
+    return "", ""
+
+
+def _finalize_otp_delivery(
+    sent_via_email: bool,
+    recipient_email: str,
+    otp_code: str,
+    purpose_title: str,
+    expiry_minutes: int,
+) -> str:
+    if _should_log_otps():
+        print(
+            f"\n[OTP VERIFICATION - {purpose_title}] Email: {recipient_email} | Code: {otp_code} (Expires in {expiry_minutes} mins)\n",
+            flush=True,
+        )
+        return "Email" if sent_via_email else "Server Console (Email delivery unavailable)"
+    if not sent_via_email:
+        print(
+            f"[OTP DELIVERY WARNING] Email delivery failed or unconfigured for {recipient_email} ({purpose_title}). "
+            f"Set BREVO_API_KEY & BREVO_SENDER_EMAIL (or DEBUG_LOG_OTPS=true for console fallback).",
+            flush=True,
+        )
+    return "Email" if sent_via_email else "Email (Email provider not configured)"
+
+
 def send_system_otp_email(
     db: Session,
     recipient_email: str,
     otp_code: str,
     purpose_title: str,
-    purpose_desc: str
+    purpose_desc: str,
+    expiry_minutes: int = 5,
+    accent_color: str = "#4f46e5",
+    badge_bg: str = "#eef2ff",
+    badge_fg: str = "#3730a3",
 ) -> str:
-    admin_user = db.query(User).filter(User.role == "admin").first()
-    cfg = db.query(AppSettings).filter(AppSettings.user_id == admin_user.id).first() if admin_user else None
-
+    brevo_ready = is_brevo_configured()
+    smtp_email, smtp_pass = _resolve_system_email_fallback_creds(db)
     sent_via_email = False
-    if cfg and cfg.smtp_email and cfg.smtp_app_password:
+
+    if brevo_ready or (smtp_email and smtp_pass):
         try:
-            clean_pass = cfg.smtp_app_password.replace(" ", "").strip()
             sent_via_email = send_email_alert(
-                smtp_email=cfg.smtp_email.strip(),
-                app_password=clean_pass,
+                smtp_email=smtp_email,
+                app_password=smtp_pass,
                 recipients_str=recipient_email,
                 subject=f"JobHunter OTP — {purpose_title}",
                 sender_name="JobHunter OTP",
-                html_body=f"""
-                <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 10px;">
-                    <h2 style="color: #4f46e5;">{purpose_title}</h2>
-                    <p>{purpose_desc}</p>
-                    <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; padding: 12px 20px; background: #eef2ff; color: #3730a3; display: inline-block; border-radius: 8px; margin: 10px 0;">
-                        {otp_code}
-                    </div>
-                    <p style="color: #64748b; font-size: 12px;">This verification code expires in 5 minutes.</p>
-                </div>
-                """
+                html_body=_build_otp_html(
+                    otp_code=otp_code,
+                    purpose_title=purpose_title,
+                    purpose_desc=purpose_desc,
+                    expiry_minutes=expiry_minutes,
+                    accent_color=accent_color,
+                    badge_bg=badge_bg,
+                    badge_fg=badge_fg,
+                ),
             )
         except Exception as e:
-            print(f"[SYSTEM OTP EMAIL ERROR] {e}")
+            print(f"[SYSTEM OTP EMAIL ERROR] {e}", flush=True)
 
-    if _should_log_otps():
-        print(f"\n[OTP VERIFICATION - {purpose_title}] Email: {recipient_email} | Code: {otp_code} (Expires in 5 mins)\n")
-        return "Email" if sent_via_email else "Server Console (Admin SMTP not configured)"
-    return "Email" if sent_via_email else "Email (Admin SMTP not configured)"
+    return _finalize_otp_delivery(
+        sent_via_email=sent_via_email,
+        recipient_email=recipient_email,
+        otp_code=otp_code,
+        purpose_title=purpose_title,
+        expiry_minutes=expiry_minutes,
+    )
+
+
+async def send_system_otp_email_async(
+    db: Session,
+    recipient_email: str,
+    otp_code: str,
+    purpose_title: str,
+    purpose_desc: str,
+    expiry_minutes: int = 5,
+    accent_color: str = "#4f46e5",
+    badge_bg: str = "#eef2ff",
+    badge_fg: str = "#3730a3",
+) -> tuple[bool, str]:
+    brevo_ready = is_brevo_configured()
+    smtp_email, smtp_pass = _resolve_system_email_fallback_creds(db)
+    sent_via_email = False
+
+    if brevo_ready or (smtp_email and smtp_pass):
+        try:
+            sent_via_email = await send_email_alert_async(
+                smtp_email=smtp_email,
+                app_password=smtp_pass,
+                recipients_str=recipient_email,
+                subject=f"JobHunter OTP — {purpose_title}",
+                sender_name="JobHunter OTP",
+                html_body=_build_otp_html(
+                    otp_code=otp_code,
+                    purpose_title=purpose_title,
+                    purpose_desc=purpose_desc,
+                    expiry_minutes=expiry_minutes,
+                    accent_color=accent_color,
+                    badge_bg=badge_bg,
+                    badge_fg=badge_fg,
+                ),
+            )
+        except Exception as e:
+            print(f"[SYSTEM OTP EMAIL ERROR] {e}", flush=True)
+
+    channel = _finalize_otp_delivery(
+        sent_via_email=sent_via_email,
+        recipient_email=recipient_email,
+        otp_code=otp_code,
+        purpose_title=purpose_title,
+        expiry_minutes=expiry_minutes,
+    )
+    return sent_via_email, channel
 
 
 scheduler = BackgroundScheduler()
@@ -669,11 +780,13 @@ def submit_access_request(payload: AccessRequestIn, db: Session = Depends(get_db
             .replace(" ", "")
             .strip()
         )
-        recipient = os.getenv("ADMIN_ALERT_EMAIL", "").strip() or (
-            admin_user.email if admin_user else ""
+        recipient = (
+            os.getenv("ADMIN_ALERT_EMAIL", "").strip()
+            or os.getenv("BREVO_SENDER_EMAIL", "").strip()
+            or (admin_user.email if admin_user else "")
         )
 
-        if smtp_email and smtp_pass and recipient:
+        if recipient and (is_brevo_configured() or (smtp_email and smtp_pass)):
             html_body = f"""
             <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #cbd5e1; border-radius: 10px;">
                 <h2 style="color: #4f46e5; margin-top: 0;">JobHunter AI — Access Request (30-User Limit Reached)</h2>
@@ -1001,40 +1114,29 @@ async def login_user(payload: UserLogin, request: Request = None, db: Session = 
                 if tg_sent:
                     channels.append("Telegram")
             except Exception as tg_err:
-                print(f"[ADMIN 2FA TELEGRAM ERROR] {tg_err}")
+                print(f"[ADMIN 2FA TELEGRAM ERROR] {tg_err}", flush=True)
 
-        if cfg and cfg.email_enabled and cfg.smtp_email and cfg.smtp_app_password:
-            try:
-                recipients = cfg.recipient_emails.strip() if cfg.recipient_emails else cfg.smtp_email
-                clean_app_pass = cfg.smtp_app_password.replace(" ", "").strip()
-                email_sent = send_email_alert(
-                    smtp_email=cfg.smtp_email.strip(),
-                    app_password=clean_app_pass,
-                    recipients_str=recipients,
-                    subject="JobHunter OTP — Admin Portal 2FA Verification Code",
-                    sender_name="JobHunter OTP",
-                    html_body=f"""
-                    <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 10px;">
-                        <h2 style="color: #b45309;">Admin Security Verification (2FA)</h2>
-                        <p>Your one-time verification code for the <strong>JobHunter AI Admin Portal</strong> is:</p>
-                        <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; padding: 12px 20px; background: #fef3c7; color: #92400e; display: inline-block; border-radius: 8px;">
-                            {otp_code}
-                        </div>
-                        <p style="color: #64748b; font-size: 12px; margin-top: 14px;">This code expires in 2 minutes.</p>
-                    </div>
-                    """
-                )
-                if email_sent:
-                    channels.append("Email")
-            except Exception as mail_err:
-                print(f"[ADMIN 2FA EMAIL ERROR] {mail_err}")
+        admin_recipient = (
+            (cfg.recipient_emails or "").strip() if cfg else ""
+        ) or (
+            (cfg.smtp_email or "").strip() if cfg else ""
+        ) or (os.getenv("BREVO_SENDER_EMAIL") or "").strip() or user.email
 
-        if _should_log_otps():
-            print(f"\n[ADMIN 2FA SECURITY] OTP for {email_clean}: {otp_code} (Expires in 2 mins)\n")
-            if not channels:
-                channels.append("Server Console (Configure Email/Telegram in Settings for remote OTP)")
+        email_sent, email_channel = await send_system_otp_email_async(
+            db=db,
+            recipient_email=admin_recipient,
+            otp_code=otp_code,
+            purpose_title="Admin Portal 2FA Verification Code",
+            purpose_desc="Your one-time verification code for the <strong>JobHunter AI Admin Portal</strong> is:",
+            expiry_minutes=2,
+            accent_color="#b45309",
+            badge_bg="#fef3c7",
+            badge_fg="#92400e",
+        )
+        if email_sent:
+            channels.append("Email")
         elif not channels:
-            channels.append("Email/Telegram not configured")
+            channels.append(email_channel)
 
         delivery_text = " & ".join(channels)
         return TokenOut(
@@ -1051,12 +1153,12 @@ async def login_user(payload: UserLogin, request: Request = None, db: Session = 
             "expires_at": datetime.utcnow() + timedelta(minutes=5),
             "user_id": user.id,
         }
-        channel = send_system_otp_email(
+        _, channel = await send_system_otp_email_async(
             db=db,
             recipient_email=email_clean,
             otp_code=otp_code,
             purpose_title="Login Verification Code (2FA)",
-            purpose_desc=f"Hello <strong>{user.full_name}</strong>, use this 6-digit security code to sign in to your JobHunter AI workspace:"
+            purpose_desc=f"Hello <strong>{user.full_name}</strong>, use this 6-digit security code to sign in to your JobHunter AI workspace:",
         )
         return TokenOut(
             requires_2fa=True,
@@ -1330,12 +1432,15 @@ def submit_feedback_milestone(
     current_user.feedback_30h_submitted_at = now_utc
     db.commit()
 
-    # Deliver feedback email to creator Gmail via configured SMTP mailer
-    recipient = (os.getenv("FEEDBACK_RECIPIENT_EMAIL") or "").strip()
+    # Deliver feedback email via Brevo (preferred) or legacy SMTP fallback
+    recipient = (
+        (os.getenv("FEEDBACK_RECIPIENT_EMAIL") or "").strip()
+        or (os.getenv("BREVO_SENDER_EMAIL") or "").strip()
+    )
     smtp_email = (os.getenv("SMTP_EMAIL") or "").strip()
     smtp_pass = (os.getenv("SMTP_APP_PASSWORD") or "").strip()
 
-    if not smtp_email or not smtp_pass or not recipient:
+    if not recipient or (not is_brevo_configured() and (not smtp_email or not smtp_pass)):
         admin_user = db.query(User).filter(User.role == "admin").first()
         if admin_user:
             admin_cfg = db.query(AppSettings).filter(AppSettings.user_id == admin_user.id).first()
@@ -1348,7 +1453,7 @@ def submit_feedback_milestone(
                     recipient = (admin_cfg.smtp_email or admin_user.email or "").strip()
 
     email_sent = False
-    if smtp_email and smtp_pass and recipient:
+    if recipient and (is_brevo_configured() or (smtp_email and smtp_pass)):
         hours_used = round(int(current_user.cumulative_usage_seconds or 0) / 3600.0, 1)
         html_body = f"""
         <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
@@ -2184,35 +2289,41 @@ async def jsearch_connection_test(
 
 
 @app.post("/email/test")
-def email_test(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def email_test(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     cfg = get_user_settings(db, current_user.id)
-    if not cfg or not cfg.smtp_email or not cfg.smtp_app_password:
-        return {"sent": False, "error": "Please enter Sender Gmail & 16-digit App Password and save settings first."}
+    brevo_ready = is_brevo_configured()
+    has_legacy_smtp = bool(cfg and cfg.smtp_email and cfg.smtp_app_password)
 
-    clean_password = cfg.smtp_app_password.replace(" ", "").strip()
-    recipients = cfg.recipient_emails.strip() if cfg.recipient_emails else cfg.smtp_email.strip()
+    if not brevo_ready and not has_legacy_smtp:
+        return {
+            "sent": False,
+            "error": "Email provider is not configured. Set BREVO_API_KEY & BREVO_SENDER_EMAIL on the server or save your Gmail SMTP credentials.",
+        }
 
-    try:
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = "JobHunter AI — Test Email Notification"
-        msg["From"] = formataddr(("JobHunter AI", cfg.smtp_email.strip()))
-        msg["To"] = recipients
+    recipients = (
+        (cfg.recipient_emails or "").strip() if cfg else ""
+    ) or (
+        (cfg.smtp_email or "").strip() if cfg else ""
+    ) or current_user.email
 
-        html = f"<h2>Success!</h2><p>Hello {current_user.full_name}, your JobHunter AI multi-email & 2FA alert system is active.</p>"
-        msg.attach(MIMEText(html, "html"))
-
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
-            server.login(cfg.smtp_email.strip(), clean_password)
-            server.sendmail(
-                cfg.smtp_email.strip(),
-                [r.strip() for r in recipients.split(",") if r.strip()],
-                msg.as_string()
-            )
-
+    html = (
+        f"<h2>Success!</h2><p>Hello {current_user.full_name}, "
+        f"your JobHunter AI email &amp; 2FA alert system is active.</p>"
+    )
+    ok = await send_email_alert_async(
+        smtp_email=(cfg.smtp_email or "").strip() if cfg else "",
+        app_password=(cfg.smtp_app_password or "").replace(" ", "").strip() if cfg else "",
+        recipients_str=recipients,
+        subject="JobHunter AI — Test Email Notification",
+        sender_name="JobHunter AI",
+        html_body=html,
+    )
+    if ok:
         return {"sent": True}
-    except Exception as e:
-        print(f"[SMTP ERROR] {e}")
-        return {"sent": False, "error": str(e)}
+    return {
+        "sent": False,
+        "error": "Test email could not be delivered. Check server logs for [BREVO SEND ERROR] details.",
+    }
 
 
 @app.get("/whatsapp/quota")
