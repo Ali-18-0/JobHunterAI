@@ -96,7 +96,30 @@ def _resolve_preset_from_settings(auto_enabled: bool, interval_seconds: Optional
     secs = int(interval_seconds or 0)
     if secs in SECONDS_TO_AUTO_SCAN_PRESET and secs > 0:
         return SECONDS_TO_AUTO_SCAN_PRESET[secs], True, secs
-    return "5h", True, 18000
+    return "off", False, 0
+
+
+def _compute_next_scan_at_iso(interval_seconds: int, base_dt: Optional[datetime] = None) -> Optional[str]:
+    secs = int(interval_seconds or 0)
+    if secs <= 0:
+        return None
+    start_dt = base_dt or datetime.now(timezone.utc)
+    if start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=timezone.utc)
+    return (start_dt + timedelta(seconds=secs)).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw_value: Optional[str]) -> Optional[datetime]:
+    raw = (raw_value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    except Exception:
+        return None
 
 
 async def _disabled_telegram_dispatcher(*args, **kwargs):
@@ -236,7 +259,9 @@ with engine.connect() as conn:
         "ALTER TABLE users ADD COLUMN feedback_30h_rating VARCHAR(40)",
         "ALTER TABLE users ADD COLUMN feedback_30h_comment TEXT",
         "ALTER TABLE users ADD COLUMN feedback_30h_submitted_at DATETIME",
-        "ALTER TABLE app_settings ADD COLUMN scan_interval_seconds INTEGER DEFAULT 7200",
+        "ALTER TABLE users ADD COLUMN onboarding_completed BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN onboarding_completed_at TIMESTAMP",
+        "ALTER TABLE app_settings ADD COLUMN scan_interval_seconds INTEGER DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN ai_enabled BOOLEAN DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN ai_provider VARCHAR(50) DEFAULT 'groq'",
         "ALTER TABLE app_settings ADD COLUMN ai_api_key VARCHAR(255) DEFAULT ''",
@@ -244,7 +269,7 @@ with engine.connect() as conn:
         "ALTER TABLE app_settings ADD COLUMN enable_ai_web_search BOOLEAN DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN ai_web_search_api_key VARCHAR(255) DEFAULT ''",
         "ALTER TABLE app_settings ADD COLUMN enable_llm_web_search BOOLEAN DEFAULT 0",
-        "ALTER TABLE app_settings ADD COLUMN enable_jobspy_public BOOLEAN DEFAULT 0",
+        "ALTER TABLE app_settings ADD COLUMN enable_jobspy_public BOOLEAN DEFAULT TRUE",
         "ALTER TABLE app_settings ADD COLUMN web_search_api_key VARCHAR(255) DEFAULT ''",
         "ALTER TABLE app_settings ADD COLUMN karachi_freshers_interns_only BOOLEAN DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN karachi_it_jobs_only BOOLEAN DEFAULT 0",
@@ -270,7 +295,150 @@ with engine.connect() as conn:
             conn.execute(text(stmt))
             conn.commit()
         except Exception:
-            pass
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+# One-time idempotent data migration in its own clean transaction (PostgreSQL + SQLite safe):
+# reset auto-scan timer to OFF for all existing users once on deploy.
+try:
+    with engine.begin() as mig_conn:
+        mig_conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "id VARCHAR(120) PRIMARY KEY, "
+                "applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+                ")"
+            )
+        )
+        already_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_auto_scan_default_off"},
+        ).fetchone()
+        if not already_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE app_settings "
+                    "SET auto_search_enabled = FALSE, "
+                    "    scan_interval_seconds = 0, "
+                    "    search_interval_hours = 0, "
+                    "    next_run_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_auto_scan_default_off"},
+            )
+            print("[MIGRATION] Reset auto-scan timer to OFF for all existing users.")
+
+        # Backfill any active auto-scan row that still has NULL/empty next_run_at
+        orphan_rows = mig_conn.execute(
+            text(
+                "SELECT id, scan_interval_seconds FROM app_settings "
+                "WHERE auto_search_enabled = TRUE AND (next_run_at IS NULL OR TRIM(next_run_at) = '')"
+            )
+        ).fetchall()
+        for row in orphan_rows:
+            row_id, row_secs = row[0], int(row[1] or 0)
+            if row_secs in (18000, 28800, 43200, 86400):
+                backfilled_next = _compute_next_scan_at_iso(row_secs)
+                mig_conn.execute(
+                    text("UPDATE app_settings SET next_run_at = :nxt WHERE id = :rid"),
+                    {"nxt": backfilled_next, "rid": row_id},
+                )
+            else:
+                mig_conn.execute(
+                    text(
+                        "UPDATE app_settings "
+                        "SET auto_search_enabled = FALSE, scan_interval_seconds = 0, "
+                        "    search_interval_hours = 0, next_run_at = NULL "
+                        "WHERE id = :rid"
+                    ),
+                    {"rid": row_id},
+                )
+        if orphan_rows:
+            print(f"[MIGRATION] Backfilled next_run_at for {len(orphan_rows)} active auto-scan row(s).")
+
+        # One-time idempotent migration: enable Source 4 (LinkedIn Public) & Source 5 (JobSpy Public) for all existing users
+        s45_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_enable_source4_source5_default_on"},
+        ).fetchone()
+        if not s45_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE app_settings "
+                    "SET enable_linkedin_public = TRUE, "
+                    "    enable_jobspy_public = TRUE"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_enable_source4_source5_default_on"},
+            )
+            print("[MIGRATION] Enabled Source 4 (LinkedIn) & Source 5 (JobSpy) for all existing users.")
+
+        # One-time idempotent migration: re-trigger onboarding wizard once for all existing regular users
+        onb_v3_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_v3"},
+        ).fetchone()
+        if not onb_v3_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL "
+                    "WHERE LOWER(COALESCE(role, 'user')) != 'admin'"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_v3"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for all existing regular users (v3).")
+
+        # One-time idempotent migration (v4): reset onboarding flag once for re-testing
+        onb_v4_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_v4"},
+        ).fetchone()
+        if not onb_v4_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL "
+                    "WHERE LOWER(COALESCE(role, 'user')) != 'admin'"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_v4"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for all existing regular users (v4).")
+
+        # One-time idempotent migration (v5): reset onboarding flag once for ALL users (including admins)
+        onb_v5_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_all_v5"},
+        ).fetchone()
+        if not onb_v5_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_all_v5"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users including admins (v5).")
+except Exception as _mig_err:
+    print(f"[MIGRATION WARNING] auto-scan reset skipped: {_mig_err}")
 
 app = FastAPI(title="JobHunter AI — Multi-User SaaS Backend")
 
@@ -278,6 +446,15 @@ _raw_allowed_origins = (os.getenv("ALLOWED_ORIGINS") or "").strip()
 _parsed_allowed_origins = [
     o.strip().rstrip("/") for o in _raw_allowed_origins.split(",") if o.strip()
 ]
+if (os.getenv("ENV") or "development").strip().lower() != "production":
+    for _dev_origin in (
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8081",
+        "http://127.0.0.1:8081",
+    ):
+        if _dev_origin not in _parsed_allowed_origins:
+            _parsed_allowed_origins.append(_dev_origin)
 _cors_origins = _parsed_allowed_origins if _parsed_allowed_origins else ["*"]
 
 app.add_middleware(
@@ -399,11 +576,14 @@ def serialize_settings(cfg: AppSettings, user: Optional[User] = None) -> dict:
         "karachi_it_jobs_only": bool(cfg.karachi_it_jobs_only),
         "min_match_score": float(cfg.min_match_score if cfg.min_match_score is not None else 45.0),
         "auto_search_enabled": auto_enabled_clean,
+        "auto_scan_enabled": auto_enabled_clean,
         "auto_scan_preset": preset_key,
         "search_interval_hours": int(interval_secs_clean // 3600) if interval_secs_clean > 0 else 0,
+        "auto_scan_interval_hours": int(interval_secs_clean // 3600) if interval_secs_clean > 0 else 0,
         "scan_interval_seconds": interval_secs_clean,
         "last_run_at": cfg.last_run_at,
-        "next_run_at": cfg.next_run_at,
+        "next_run_at": cfg.next_run_at if auto_enabled_clean else None,
+        "next_scan_at": cfg.next_run_at if auto_enabled_clean else None,
     }
 
 
@@ -422,7 +602,7 @@ def get_user_settings(db: Session, user_id: int) -> AppSettings:
             enable_ai_web_search=False,
             ai_web_search_api_key="",
             enable_llm_web_search=False,
-            enable_jobspy_public=False,
+            enable_jobspy_public=True,
             web_search_api_key="",
             active_filter_block="it",
             it_selected_options=json.dumps(["it_all_jobs"]),
@@ -438,10 +618,10 @@ def get_user_settings(db: Session, user_id: int) -> AppSettings:
             include_internships_trainee=True,
             karachi_freshers_interns_only=False,
             karachi_it_jobs_only=False,
-            auto_search_enabled=True,
+            auto_search_enabled=False,
             min_match_score=45.0,
-            search_interval_hours=5,
-            scan_interval_seconds=18000,
+            search_interval_hours=0,
+            scan_interval_seconds=0,
         )
         db.add(cfg)
         db.commit()
@@ -698,18 +878,25 @@ def scheduled_background_job():
             interval_secs = int(cfg.scan_interval_seconds or 0)
             if interval_secs not in (18000, 28800, 43200, 86400):
                 continue
-            last_scan = u.last_scan_at
-            if last_scan is not None:
-                if last_scan.tzinfo is None:
-                    last_scan = last_scan.replace(tzinfo=timezone.utc)
-                if (now_utc - last_scan).total_seconds() < interval_secs:
+            next_due = _parse_iso_utc(cfg.next_run_at)
+            if next_due is not None:
+                if now_utc < next_due:
                     continue
+            else:
+                last_scan = u.last_scan_at
+                if last_scan is not None:
+                    if last_scan.tzinfo is None:
+                        last_scan = last_scan.replace(tzinfo=timezone.utc)
+                    if (now_utc - last_scan).total_seconds() < interval_secs:
+                        continue
             tok_uid = _CURRENT_SCAN_USER_ID.set(u.id)
             tok_skip = _WHATSAPP_QUOTA_SKIPPED.set(False)
             try:
                 asyncio.run(run_agent_for_user(db, u.id))
-                u.last_scan_at = datetime.now(timezone.utc)
-                cfg.last_run_at = u.last_scan_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+                done_dt = datetime.now(timezone.utc)
+                u.last_scan_at = done_dt
+                cfg.last_run_at = done_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+                cfg.next_run_at = _compute_next_scan_at_iso(interval_secs, done_dt)
                 if (getattr(u, "role", "") or "").lower() != "admin":
                     u.cumulative_usage_seconds = int(getattr(u, "cumulative_usage_seconds", 0) or 0) + interval_secs
                 db.commit()
@@ -1280,6 +1467,21 @@ def get_me(current_user: User = Depends(get_current_user)):
     return current_user
 
 
+@app.post("/auth/complete-onboarding")
+def complete_onboarding(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    current_user.onboarding_completed = True
+    current_user.onboarding_completed_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(current_user)
+    return {
+        "status": "ok",
+        "onboarding_completed": True,
+    }
+
+
 @app.post("/auth/change-password")
 def change_user_password(
     payload: ChangePasswordIn,
@@ -1635,7 +1837,7 @@ def admin_list_users(admin_user: User = Depends(require_admin), db: Session = De
                 live_status=live_status,
                 active_tab=presence.get("active_tab") if live_status in ("Active", "Working") else None,
                 auto_scan_enabled=bool(cfg.auto_search_enabled) if cfg else False,
-                scan_interval_seconds=int(cfg.scan_interval_seconds or 7200) if cfg else 7200,
+                scan_interval_seconds=int(cfg.scan_interval_seconds or 0) if cfg else 0,
                 last_run_at=cfg.last_run_at if cfg else None,
                 failed_login_attempts=int(getattr(u, "failed_login_attempts", 0) or 0),
                 lockout_cycles=int(getattr(u, "lockout_cycles", 0) or 0),
@@ -2065,9 +2267,17 @@ def save_settings(
         bool(getattr(cfg, "enable_global_apis", False)),
     )
     data = payload.model_dump(exclude_unset=True)
+    prev_auto_enabled = bool(cfg.auto_search_enabled)
+    prev_scan_interval = int(cfg.scan_interval_seconds or 0)
+    prev_next_dt = _parse_iso_utc(cfg.next_run_at)
 
     # Strict Auto-Scan Schedule preset validation: only off, 5h (18000s), 8h (28800s), 12h (43200s), 1d (86400s)
     preset_raw = data.pop("auto_scan_preset", None)
+    timer_fields_provided = (
+        preset_raw is not None
+        or "scan_interval_seconds" in data
+        or "auto_search_enabled" in data
+    )
     if preset_raw is not None:
         preset_clean = str(preset_raw).strip().lower()
         if preset_clean not in ALLOWED_AUTO_SCAN_PRESETS:
@@ -2118,6 +2328,23 @@ def save_settings(
         if key == "whatsapp_alerts_enabled" and val is not None:
             current_user.whatsapp_alerts_enabled = bool(val)
             continue
+        if key == "recipient_emails" and val is not None:
+            raw_parts = [
+                p.strip()
+                for p in str(val).replace(";", ",").replace("\n", ",").split(",")
+                if p.strip()
+            ]
+            deduped = []
+            seen_emails = set()
+            for item in raw_parts:
+                lower = item.lower()
+                if lower not in seen_emails:
+                    seen_emails.add(lower)
+                    deduped.append(item)
+                if len(deduped) >= 5:
+                    break
+            setattr(cfg, key, ", ".join(deduped))
+            continue
         if key == "scan_interval_seconds" and val is not None:
             setattr(cfg, key, int(val))
         elif key == "results_per_source" and val is not None:
@@ -2130,6 +2357,19 @@ def save_settings(
             setattr(cfg, key, json.dumps(list(val)[:2]))
         elif val is not None:
             setattr(cfg, key, val)
+
+    # Always ensure next_run_at is a valid UTC ISO timestamp when auto-scan is enabled,
+    # and NULL when disabled. Never reset a valid future next_run_at on unrelated saves.
+    final_auto_enabled = bool(cfg.auto_search_enabled)
+    final_interval_secs = int(cfg.scan_interval_seconds or 0)
+    if not final_auto_enabled or final_interval_secs <= 0:
+        cfg.next_run_at = None
+    else:
+        interval_changed = final_interval_secs != prev_scan_interval
+        just_turned_on = not prev_auto_enabled
+        missing_or_expired = prev_next_dt is None or prev_next_dt <= datetime.now(timezone.utc)
+        if just_turned_on or interval_changed or missing_or_expired:
+            cfg.next_run_at = _compute_next_scan_at_iso(final_interval_secs)
 
     # Source 3 (Search API + Groq) requires either its dedicated Serper/Tavily key or backend env key.
     has_s3_search_key = bool(
@@ -2403,6 +2643,8 @@ async def trigger_agent_now(
         result = await run_agent_for_user(db, current_user.id, force_refresh=effective_force_refresh)
         done_utc = datetime.now(timezone.utc)
         cfg.last_run_at = done_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+        if bool(cfg.auto_search_enabled) and int(cfg.scan_interval_seconds or 0) > 0:
+            cfg.next_run_at = _compute_next_scan_at_iso(int(cfg.scan_interval_seconds), done_utc)
         current_user.last_scan_at = done_utc
         current_user.last_active_at = done_utc
         db.commit()

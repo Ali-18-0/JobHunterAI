@@ -49,6 +49,7 @@ export const fetchRegistrationStatus = () => API.get("/auth/registration-status"
 export const submitAccessRequest = (data) => API.post("/auth/access-request", data).then((r) => r.data);
 export const loginUser = (data) => API.post("/auth/login", data).then((r) => r.data);
 export const fetchCurrentUser = () => API.get("/auth/me").then((r) => r.data);
+export const completeOnboarding = () => API.post("/auth/complete-onboarding").then((r) => r.data);
 export const sendHeartbeat = (data = {}) =>
   API.post("/auth/heartbeat", data).then((r) => r.data);
 export const sendAwayBeacon = (activeTab = null) => {

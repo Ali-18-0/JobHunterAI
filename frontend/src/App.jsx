@@ -42,8 +42,14 @@ import {
   submitFeedbackMilestone,
 } from "./api";
 import { formatWebExecutionLog } from "./utils/executionLogFormatter";
+import WebAmbientBackdrop from "./components/WebAmbientBackdrop";
+import OnboardingWizard from "./components/OnboardingWizard";
+import RecipientEmailsInput from "./components/RecipientEmailsInput";
 import {
   Briefcase,
+  LayoutDashboard,
+  MessageCircle,
+  Search,
   FileText,
   Send,
   RefreshCw,
@@ -92,7 +98,24 @@ import {
   Unlock,
 } from "lucide-react";
 
-const VALID_TABS = ["admin", "jobs", "cvs", "settings", "logs", "account"];
+const VALID_TABS = [
+  "admin",
+  "dashboard",
+  "cvs",
+  "jobs",
+  "ai",
+  "email",
+  "whatsapp",
+  "logs",
+  "account",
+  "settings",
+];
+
+function normalizeTab(tabName) {
+  if (tabName === "settings") return "ai";
+  if (tabName === "whatsapp") return "email";
+  return tabName;
+}
 
 function getSavedTabKey(userObj) {
   return userObj?.id ? `jobhunter_active_tab_${userObj.id}` : "jobhunter_active_tab";
@@ -102,20 +125,20 @@ function readHashTab() {
   try {
     const hash = window.location.hash || "";
     const m = hash.match(/^#tab=([a-z0-9_-]+)$/i);
-    return m ? m[1].toLowerCase() : null;
+    return m ? normalizeTab(m[1].toLowerCase()) : null;
   } catch {
     return null;
   }
 }
 
 function resolveRestoredTab(userObj) {
-  const defaultTab = userObj?.role === "admin" ? "admin" : "jobs";
+  const defaultTab = userObj?.role === "admin" ? "admin" : "dashboard";
   const isAllowed = (t) =>
     Boolean(t && VALID_TABS.includes(t) && (t !== "admin" || userObj?.role === "admin"));
   const hashTab = readHashTab();
-  if (isAllowed(hashTab)) return hashTab;
+  if (isAllowed(hashTab)) return normalizeTab(hashTab);
   try {
-    const stored = localStorage.getItem(getSavedTabKey(userObj));
+    const stored = normalizeTab(localStorage.getItem(getSavedTabKey(userObj)));
     if (isAllowed(stored)) return stored;
   } catch {
     // ignore storage errors
@@ -164,6 +187,13 @@ const INTERVAL_OPTIONS = [
   { label: "1 day", preset: "1d", seconds: 86400 },
 ];
 const VALID_ACTIVE_INTERVALS = [18000, 28800, 43200, 86400];
+
+function computeRemainingSecondsFromIso(isoStr) {
+  if (!isoStr || typeof isoStr !== "string") return null;
+  const targetMs = Date.parse(isoStr);
+  if (!Number.isFinite(targetMs)) return null;
+  return Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+}
 
 function getAvatarStorageKey(userObj) {
   if (!userObj) return "jobhunter_avatar_guest";
@@ -646,14 +676,10 @@ function HoldPasswordInput({
       />
       <button
         type="button"
-        tabIndex={-1}
-        title="Hold to show password"
-        onMouseDown={() => setVisible(true)}
-        onMouseUp={() => setVisible(false)}
-        onMouseLeave={() => setVisible(false)}
-        onTouchStart={() => setVisible(true)}
-        onTouchEnd={() => setVisible(false)}
-        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-indigo-600 focus:outline-none select-none p-1.5"
+        title={visible ? "Hide password" : "Show password"}
+        aria-label={visible ? "Hide password" : "Show password"}
+        onClick={() => setVisible((v) => !v)}
+        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-indigo-600 focus:outline-none select-none p-1.5 cursor-pointer"
       >
         {visible ? <EyeOff size={19} /> : <Eye size={19} />}
       </button>
@@ -704,6 +730,7 @@ export default function App() {
     full_name: "",
     email: "",
     password: "",
+    confirm_password: "",
     new_password: "",
   });
   const [authLoading, setAuthLoading] = useState(false);
@@ -797,7 +824,7 @@ export default function App() {
   const [twoFaLoading, setTwoFaLoading] = useState(false);
 
   // --- Navigation, Responsive Drawer & Floating Toast ---
-  const [activeTab, setActiveTab] = useState("jobs");
+  const [activeTab, setActiveTab] = useState("dashboard");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
@@ -832,7 +859,7 @@ export default function App() {
   const [feedbackRating, setFeedbackRating] = useState("");
   const [feedbackComment, setFeedbackComment] = useState("");
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
-  const [timerIntervalDraft, setTimerIntervalDraft] = useState(18000);
+  const [timerIntervalDraft, setTimerIntervalDraft] = useState(0);
   const [savingTimer, setSavingTimer] = useState(false);
   const [profileAvatar, setProfileAvatar] = useState("");
   const [avatarUrlInput, setAvatarUrlInput] = useState("");
@@ -875,9 +902,10 @@ export default function App() {
   });
   const [reanalyzingId, setReanalyzingId] = useState(null);
 
-  // --- Customizable Live Countdown Timer State ---
-  const [scanIntervalSec, setScanIntervalSec] = useState(18000);
-  const [secondsLeft, setSecondsLeft] = useState(18000);
+  // --- Customizable Live Countdown Timer State (Default OFF until user explicitly enables) ---
+  const [scanIntervalSec, setScanIntervalSec] = useState(0);
+  const [nextScanAt, setNextScanAt] = useState(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
   const autoTriggerLockRef = useRef(false);
 
   // --- Admin Portal State ---
@@ -949,7 +977,13 @@ export default function App() {
     setOtpMessage("");
     setAuthError("");
     setAuthSuccess("");
-    setAuthForm({ full_name: "", email: "", password: "", new_password: "" });
+    setAuthForm({
+      full_name: "",
+      email: "",
+      password: "",
+      confirm_password: "",
+      new_password: "",
+    });
   };
 
   const handleAuthSubmit = async (e) => {
@@ -961,6 +995,12 @@ export default function App() {
       const { isValid } = evaluatePasswordRules(authForm.password);
       if (!isValid) {
         setAuthError("Please satisfy all 4 password security requirements before continuing.");
+        return;
+      }
+      if (authForm.password !== authForm.confirm_password) {
+        setAuthError(
+          "Passwords do not match. Please ensure it matches the password entered above."
+        );
         return;
       }
     }
@@ -995,6 +1035,7 @@ export default function App() {
             full_name: "",
             email: authForm.email,
             password: "",
+            confirm_password: "",
             new_password: "",
           });
           setAuthView("user-login");
@@ -1017,7 +1058,11 @@ export default function App() {
           res = await verifyUserOTP({ email: authForm.email, otp_code: otpCode });
         }
       } else if (authView === "user-register") {
-        res = await registerUser(authForm);
+        res = await registerUser({
+          full_name: authForm.full_name,
+          email: authForm.email,
+          password: authForm.password,
+        });
       } else {
         const portalType = authView === "admin-login" ? "admin" : "user";
         res = await loginUser({
@@ -1036,12 +1081,18 @@ export default function App() {
 
       sessionStorage.setItem("jobhunter_token", res.access_token);
       setUser(res.user);
-      setAuthForm({ full_name: "", email: "", password: "", new_password: "" });
+      setAuthForm({
+        full_name: "",
+        email: "",
+        password: "",
+        confirm_password: "",
+        new_password: "",
+      });
       setOtpStep(false);
       setOtpCode("");
       setOtpMessage("");
       setAuthSuccess("");
-      const defaultTab = res.user.role === "admin" ? "admin" : "jobs";
+      const defaultTab = res.user.role === "admin" ? "admin" : "dashboard";
       setActiveTab(defaultTab);
       try {
         localStorage.setItem(getSavedTabKey(res.user), defaultTab);
@@ -1071,13 +1122,14 @@ export default function App() {
   };
 
   const selectTab = (tabName) => {
-    setActiveTab(tabName);
+    const nextTab = normalizeTab(tabName);
+    setActiveTab(nextTab);
     setMobileMenuOpen(false);
     try {
       if (user) {
-        localStorage.setItem(getSavedTabKey(user), tabName);
+        localStorage.setItem(getSavedTabKey(user), nextTab);
       }
-      window.history.replaceState(null, "", `#tab=${tabName}`);
+      window.history.replaceState(null, "", `#tab=${nextTab}`);
     } catch {
       // ignore storage/history errors
     }
@@ -1099,6 +1151,10 @@ export default function App() {
     setJobs([]);
     setCvs([]);
     setSettings(null);
+    setNextScanAt(null);
+    setScanIntervalSec(0);
+    setTimerIntervalDraft(0);
+    setSecondsLeft(0);
     setAdminUsers([]);
     setSelectedJobModal(null);
     setMobileMenuOpen(false);
@@ -1107,7 +1163,7 @@ export default function App() {
     setOtpMessage("");
     setAuthSuccess("");
     setAuthView("user-login");
-    setActiveTab("jobs");
+    setActiveTab("dashboard");
   };
 
   // 10-Minute Web Inactivity Auto-Logout (including minimized/backgrounded tabs)
@@ -1189,13 +1245,21 @@ export default function App() {
       setLogs(lg);
 
       const rawSavedInterval = Number(cfg?.scan_interval_seconds) || 0;
-      const autoOn = cfg?.auto_search_enabled !== false && rawSavedInterval > 0;
+      const autoOn = Boolean(cfg?.auto_search_enabled) && rawSavedInterval > 0;
       const clampedInterval = VALID_ACTIVE_INTERVALS.includes(rawSavedInterval)
         ? rawSavedInterval
-        : 18000;
-      setScanIntervalSec(autoOn ? clampedInterval : 0);
-      setTimerIntervalDraft(autoOn ? clampedInterval : 0);
-      setSecondsLeft((prev) => (prev > clampedInterval || prev <= 0 ? clampedInterval : prev));
+        : 0;
+      const effectiveInterval = autoOn && clampedInterval > 0 ? clampedInterval : 0;
+      const serverNextScanAt =
+        effectiveInterval > 0 ? cfg?.next_scan_at || cfg?.next_run_at || null : null;
+      const serverRemaining = computeRemainingSecondsFromIso(serverNextScanAt);
+
+      setScanIntervalSec(effectiveInterval);
+      setTimerIntervalDraft(effectiveInterval);
+      setNextScanAt(serverNextScanAt);
+      setSecondsLeft(
+        effectiveInterval === 0 || serverRemaining === null ? 0 : serverRemaining
+      );
     } catch (err) {
       if (err?.response?.status === 401 || err?.response?.status === 403) {
         handleLogout();
@@ -1430,7 +1494,6 @@ export default function App() {
     if (agentRunning) return;
     if (explicitRefreshNow && Date.now() < refreshNowCooldownUntil) return;
     setAgentRunning(true);
-    setSecondsLeft(scanIntervalSec);
 
     const isAdminReq = (user?.role || "").toLowerCase() === "admin";
     const sendForce = isAdminReq
@@ -1454,7 +1517,6 @@ export default function App() {
           setRefreshNowCooldownUntil(Date.now() + 30000);
         }
       }
-      setSecondsLeft(scanIntervalSec);
       if (res?.quota_exceeded) {
         showToast("error", res.quota_message || JSEARCH_QUOTA_EXCEEDED_MSG);
       } else if (!isAdminReq && res?.used_cache) {
@@ -1515,7 +1577,10 @@ export default function App() {
       sendHeartbeat({
         status: "online",
         active_tab: activeTab,
-        auto_scan_status: settings?.auto_search_enabled === false ? "off" : "on",
+        auto_scan_status:
+          settings?.auto_search_enabled && Number(settings?.scan_interval_seconds || 0) > 0
+            ? "on"
+            : "off",
         elapsed_seconds: elapsedSeconds,
       })
         .then((res) => {
@@ -1593,26 +1658,29 @@ export default function App() {
     };
   }, [user, activeTab]);
 
-  // Live 1-Second Countdown Ticker
-  const isAutoSearchEnabled = settings ? settings.auto_search_enabled !== false : true;
+  // Live 1-Second Countdown Ticker (Strictly OFF unless explicitly enabled and synced to backend UTC next_scan_at)
+  const isAutoSearchEnabled = Boolean(settings?.auto_search_enabled) && scanIntervalSec > 0;
   useEffect(() => {
-    if (!user || !isAutoSearchEnabled) return;
+    if (!user || !isAutoSearchEnabled || !nextScanAt) return;
 
-    const ticker = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          if (!autoTriggerLockRef.current && !agentRunning) {
-            autoTriggerLockRef.current = true;
-            handleRunAgentRef.current?.(true);
-          }
-          return scanIntervalSec;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const tick = () => {
+      const remaining = computeRemainingSecondsFromIso(nextScanAt);
+      if (remaining === null) {
+        setSecondsLeft(0);
+        return;
+      }
+      setSecondsLeft(remaining);
+      if (remaining <= 0 && !autoTriggerLockRef.current && !agentRunning) {
+        autoTriggerLockRef.current = true;
+        handleRunAgentRef.current?.(true);
+      }
+    };
+
+    tick();
+    const ticker = setInterval(tick, 1000);
 
     return () => clearInterval(ticker);
-  }, [user, isAutoSearchEnabled, scanIntervalSec, agentRunning]);
+  }, [user, isAutoSearchEnabled, nextScanAt, agentRunning]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1709,8 +1777,9 @@ export default function App() {
     setSavingTimer(true);
     try {
       setScanIntervalSec(effectiveSecs);
-      if (!isTurningOff) {
-        setSecondsLeft(effectiveSecs);
+      if (isTurningOff) {
+        setNextScanAt(null);
+        setSecondsLeft(0);
       }
       if (settings) {
         const nextSettings = normalizeSettingsState({
@@ -1719,13 +1788,18 @@ export default function App() {
           auto_scan_preset: matchedOpt.preset,
           scan_interval_seconds: effectiveSecs,
         });
-        setSettings(nextSettings);
-        await updateSettings({
+        const updated = await updateSettings({
           ...buildSettingsPayload(nextSettings),
           auto_search_enabled: !isTurningOff,
           auto_scan_preset: matchedOpt.preset,
           scan_interval_seconds: effectiveSecs,
         });
+        const synced = normalizeSettingsState({ ...nextSettings, ...updated });
+        setSettings(synced);
+        const serverNextAt = !isTurningOff ? updated?.next_scan_at || updated?.next_run_at || null : null;
+        const serverRem = computeRemainingSecondsFromIso(serverNextAt);
+        setNextScanAt(serverNextAt);
+        setSecondsLeft(isTurningOff || serverRem === null ? 0 : serverRem);
       }
       showToast("success", `Auto-scan schedule saved: ${matchedOpt.label}.`);
     } catch (err) {
@@ -2572,11 +2646,30 @@ export default function App() {
       badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
       accentBar: "from-amber-500 to-orange-500",
     },
-  ].map((meta) => {
+  ].map((meta, origIdx) => {
+    const isEnabled =
+      meta.key === "jsearch"
+        ? Boolean(settings?.enable_jsearch)
+        : meta.key === "ai_web_search"
+        ? Boolean(settings?.enable_ai_web_search)
+        : meta.key === "llm_web_search"
+        ? Boolean(settings?.enable_llm_web_search)
+        : meta.key === "linkedin_public"
+        ? settings
+          ? Boolean(settings.enable_linkedin_public)
+          : true
+        : meta.key === "jobspy_public"
+        ? settings
+          ? Boolean(settings.enable_jobspy_public)
+          : true
+        : Boolean(settings?.enable_global_apis);
+
     const apiBucket = groupedJobsData?.sources?.[meta.key];
     if (apiBucket) {
       return {
         ...meta,
+        origIdx,
+        isEnabled,
         best: Array.isArray(apiBucket.best) ? apiBucket.best : [],
         lowest: Array.isArray(apiBucket.lowest) ? apiBucket.lowest : [],
         bestCount: Number(apiBucket.best_count || 0),
@@ -2601,12 +2694,18 @@ export default function App() {
       .sort((a, b) => Number(a.match_score || 0) - Number(b.match_score || 0));
     return {
       ...meta,
+      origIdx,
+      isEnabled,
       best,
       lowest,
       bestCount: best.length,
       lowestCount: lowest.length,
       totalCount: matching.length,
     };
+  }).sort((a, b) => {
+    if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
+    if (a.isEnabled !== b.isEnabled) return a.isEnabled ? -1 : 1;
+    return a.origIdx - b.origIdx;
   });
 
   const systemAdmins = adminUsers.filter((u) => u.role === "admin");
@@ -2630,144 +2729,149 @@ export default function App() {
     const isForgot = authView === "forgot-password";
 
     const registerPasswordValid = evaluatePasswordRules(authForm.password).isValid;
+    const hasRegisterConfirm = (authForm.confirm_password || "").length > 0;
+    const registerPasswordsMatch =
+      authForm.password.length > 0 &&
+      hasRegisterConfirm &&
+      authForm.password === authForm.confirm_password;
+    const registerPasswordsMismatch =
+      authForm.password.length > 0 &&
+      hasRegisterConfirm &&
+      authForm.password !== authForm.confirm_password;
     const forgotPasswordValid = evaluatePasswordRules(authForm.new_password).isValid;
 
     const isSubmitDisabled =
       authLoading ||
-      (isRegister && !otpStep && !registerPasswordValid) ||
+      (isRegister && !otpStep && (!registerPasswordValid || !registerPasswordsMatch)) ||
       (isForgot && otpStep && !forgotPasswordValid);
 
     return (
-      <div className="jh-dark min-h-[100dvh] w-full flex flex-col-reverse lg:flex-row-reverse items-stretch bg-[#090d16] text-slate-100 overflow-x-hidden">
+      <div className="jh-light min-h-[100dvh] w-full flex flex-col-reverse lg:flex-row-reverse items-stretch bg-transparent text-[#0F172A] relative overflow-x-clip">
+        <WebAmbientBackdrop variant="tinted" />
+
         {/* RIGHT PANEL (DESKTOP) / BELOW-THE-FOLD SUMMARY (MOBILE) */}
         <div
-          className={`lg:w-[44%] w-full flex flex-col justify-start gap-8 px-6 sm:px-10 md:px-12 pt-6 sm:pt-10 pb-8 text-white relative overflow-hidden border-t lg:border-t-0 lg:border-l border-slate-800/80 transition-colors duration-500 ${
-            isAdminLogin
-              ? "bg-gradient-to-b from-[#131722] via-[#17131a] to-[#0b0f17]"
-              : "bg-gradient-to-b from-[#111827] via-[#0e1526] to-[#090d16]"
+          className={`relative z-10 lg:w-[44%] w-full flex flex-col justify-between gap-8 px-6 sm:px-10 md:px-12 pt-8 sm:pt-12 pb-8 text-[#0F172A] overflow-hidden border-t lg:border-t-0 lg:border-l border-white/60 backdrop-blur-md transition-colors duration-500 ${
+            isAdminLogin ? "bg-amber-50/45" : "bg-white/45"
           }`}
         >
-          <div className="relative z-10 hidden lg:flex items-center gap-3">
-            <BrandLogoMark isAdmin={isAdminLogin} size="md" />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xl font-extrabold tracking-tight text-white">
-                  JobHunter{" "}
-                  <span className={isAdminLogin ? "text-amber-400" : "text-indigo-400"}>
-                    AI
+          <div className="space-y-8">
+            <div className="hidden lg:flex items-center gap-3">
+              <BrandLogoMark isAdmin={isAdminLogin} size="md" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xl font-extrabold tracking-tight text-[#0F172A]">
+                    JobHunter{" "}
+                    <span className={isAdminLogin ? "text-amber-600" : "text-[#4F46E5]"}>AI</span>
                   </span>
-                </span>
-                <span
-                  className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border ${
-                    isAdminLogin
-                      ? "bg-amber-500/15 text-amber-300 border-amber-400/35"
-                      : "bg-indigo-500/15 text-indigo-300 border-indigo-400/35"
-                  }`}
-                >
-                  {isAdminLogin ? "Admin" : "Workspace"}
-                </span>
+                  <span
+                    className={`text-[10px] font-bold uppercase px-2.5 py-0.5 rounded-full border ${
+                      isAdminLogin
+                        ? "bg-amber-100 text-amber-800 border-amber-300"
+                        : "bg-indigo-100 text-indigo-800 border-indigo-200"
+                    }`}
+                  >
+                    {isAdminLogin ? "Admin" : "Workspace"}
+                  </span>
+                </div>
+                <p className="text-xs text-[#475569] mt-0.5 font-medium">
+                  Multi-source job discovery &amp; CV matching
+                </p>
               </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Multi-source job discovery &amp; CV matching
-              </p>
+            </div>
+
+            <div className="my-2 lg:my-0 max-w-md space-y-5">
+              <div className="space-y-2.5">
+                <p className="text-[11px] font-extrabold uppercase tracking-widest text-[#4F46E5]">
+                  {isAdminLogin ? "Administrator Access" : "Automated Job Discovery"}
+                </p>
+                <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-snug text-[#0F172A]">
+                  {isAdminLogin ? (
+                    <>
+                      Platform oversight &amp;{" "}
+                      <span className="text-amber-600">career tools in one place.</span>
+                    </>
+                  ) : (
+                    <>
+                      Match your CV against live roles{" "}
+                      <span className="text-[#4F46E5]">on your schedule.</span>
+                    </>
+                  )}
+                </h1>
+                <p className="text-sm text-[#475569] leading-relaxed">
+                  {isAdminLogin
+                    ? "Verify with 2FA OTP, manage registered users, and run personal job scans from a single workspace."
+                    : "Upload your CV once, configure your preferred job sources and filters, and review ranked opportunities automatically."}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3.5">
+                <div className="p-4 rounded-2xl bg-white/85 backdrop-blur-md border border-[#E2E8F0] shadow-xs">
+                  <p className="text-sm font-extrabold text-[#0F172A] flex items-center gap-2">
+                    <CheckCircle
+                      size={16}
+                      className={isAdminLogin ? "text-amber-600" : "text-emerald-600"}
+                    />
+                    {isAdminLogin ? "User Directory & Controls" : "Multi-Source Deduplication"}
+                  </p>
+                  <p className="text-xs text-[#475569] mt-1 leading-relaxed">
+                    {isAdminLogin
+                      ? "Toggle account status, review workspace activity, and run your own scans."
+                      : "Combines API and public job feeds while filtering duplicates and expired roles."}
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white/85 backdrop-blur-md border border-[#E2E8F0] shadow-xs">
+                  <p className="text-sm font-extrabold text-[#0F172A] flex items-center gap-2">
+                    <CheckCircle
+                      size={16}
+                      className={isAdminLogin ? "text-amber-600" : "text-emerald-600"}
+                    />
+                    {isAdminLogin ? "2FA & Auto-Lock Security" : "Flexible Auto-Scan Timer"}
+                  </p>
+                  <p className="text-xs text-[#475569] mt-1 leading-relaxed">
+                    {isAdminLogin
+                      ? "6-digit email OTP verification with automatic inactivity protection."
+                      : "Choose Off, 5 hours, up to 1 day with manual scan anytime."}
+                  </p>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div className="relative z-10 my-4 lg:my-0 max-w-md space-y-5">
-            <div className="space-y-2.5">
-              <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">
-                {isAdminLogin ? "Administrator Access" : "Automated Job Discovery"}
-              </p>
-              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-snug text-white">
-                {isAdminLogin ? (
-                  <>
-                    Platform oversight &amp;{" "}
-                    <span className="text-amber-400">career tools in one place.</span>
-                  </>
-                ) : (
-                  <>
-                    Match your CV against live roles{" "}
-                    <span className="text-indigo-400">on your schedule.</span>
-                  </>
-                )}
-              </h1>
-              <p className="text-sm text-slate-400 leading-relaxed">
-                {isAdminLogin
-                  ? "Verify with 2FA OTP, manage registered users, and run personal job scans from a single workspace."
-                  : "Upload your CV once, configure your preferred job sources and filters, and review ranked opportunities automatically."}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
-              <div className="p-3.5 rounded-xl bg-slate-900/70 border border-slate-800">
-                <p className="text-sm font-bold text-slate-100 flex items-center gap-2">
-                  <CheckCircle
-                    size={16}
-                    className={isAdminLogin ? "text-amber-400" : "text-emerald-400"}
-                  />
-                  {isAdminLogin ? "User Directory & Controls" : "Multi-Source Deduplication"}
-                </p>
-                <p className="text-xs text-slate-400 mt-1">
-                  {isAdminLogin
-                    ? "Toggle account status, review workspace activity, and run your own scans."
-                    : "Combines API and public job feeds while filtering duplicates and expired roles."}
-                </p>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-slate-900/70 border border-slate-800">
-                <p className="text-sm font-bold text-slate-100 flex items-center gap-2">
-                  <ShieldCheck
-                    size={16}
-                    className={isAdminLogin ? "text-amber-400" : "text-sky-400"}
-                  />
-                  {isAdminLogin ? "2FA & Auto-Lock Security" : "Flexible Auto-Scan Timer"}
-                </p>
-                <p className="text-xs text-slate-400 mt-1">
-                  {isAdminLogin
-                    ? "6-digit email OTP verification with automatic 5-minute inactivity lock."
-                    : "Choose Off, 2 hours, up to 24 hours with manual scan anytime."}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 border-t border-slate-800/80 pt-4 mt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[#475569] border-t border-slate-300/60 pt-4 mt-2">
             <span>© 2026 JobHunter AI</span>
-            <span>2FA &amp; 5-Min Inactivity Lock</span>
+            <span>2FA &amp; Secure Workspace</span>
           </div>
         </div>
 
         {/* LEFT PANEL (DESKTOP) / ABOVE-THE-FOLD PRIMARY PANEL (MOBILE) */}
-        <div className="lg:w-[56%] w-full flex flex-col justify-start px-5 sm:px-8 md:px-12 pt-5 sm:pt-8 lg:pt-10 pb-8 bg-[#090d16] overflow-x-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative z-10 lg:w-[56%] w-full flex flex-col justify-start px-4 sm:px-8 md:px-12 pt-5 sm:pt-8 lg:pt-10 pb-8 bg-transparent overflow-x-clip">
+          <div className="w-full max-w-xl mx-auto flex flex-wrap items-center justify-between gap-3">
             <div className="flex lg:hidden items-center gap-2.5">
               <BrandLogoMark isAdmin={isAdminLogin} size="md" />
-              <span className="text-lg font-extrabold tracking-tight text-white">
+              <span className="text-lg font-extrabold tracking-tight text-[#0F172A]">
                 JobHunter{" "}
-                <span className={isAdminLogin ? "text-amber-400" : "text-indigo-400"}>AI</span>
+                <span className={isAdminLogin ? "text-amber-600" : "text-[#4F46E5]"}>AI</span>
               </span>
             </div>
 
-            <div className="relative inline-flex items-center p-1 rounded-xl bg-slate-900 border border-slate-800 w-full sm:w-auto sm:ml-auto max-w-xs sm:max-w-none">
+            <div className="relative inline-flex items-center p-1 rounded-xl bg-indigo-50/95 backdrop-blur-md border border-indigo-200/90 shadow-xs w-full sm:w-auto sm:ml-auto max-w-xs sm:max-w-none">
               <div
                 style={{
                   transition: "transform 420ms cubic-bezier(0.22, 1, 0.36, 1)",
                   transform: isAdminLogin ? "translateX(100%)" : "translateX(0%)",
                 }}
                 className={`absolute top-1 left-1 bottom-1 w-[calc(50%-4px)] rounded-lg shadow-sm pointer-events-none ${
-                  isAdminLogin
-                    ? "bg-amber-600"
-                    : "bg-indigo-600"
+                  isAdminLogin ? "bg-amber-600" : "bg-[#4F46E5]"
                 }`}
               />
 
               <button
                 type="button"
                 onClick={() => switchAuthView("user-login")}
-                className={`relative z-10 flex-1 sm:flex-initial px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors duration-200 sm:min-w-[132px] ${
-                  !isAdminLogin
-                    ? "text-white"
-                    : "text-slate-400 hover:text-slate-200"
+                className={`relative z-10 flex-1 sm:flex-initial px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors duration-200 sm:min-w-[132px] cursor-pointer ${
+                  !isAdminLogin ? "text-white" : "text-slate-600 hover:text-[#0F172A]"
                 }`}
               >
                 <ArrowLeft
@@ -2782,50 +2886,49 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => switchAuthView("admin-login")}
-                className={`relative z-10 flex-1 sm:flex-initial px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors duration-200 sm:min-w-[132px] ${
-                  isAdminLogin
-                    ? "text-white"
-                    : "text-slate-400 hover:text-amber-300"
+                className={`relative z-10 flex-1 sm:flex-initial px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors duration-200 sm:min-w-[132px] cursor-pointer ${
+                  isAdminLogin ? "text-white" : "text-slate-600 hover:text-amber-700"
                 }`}
               >
                 <Shield
                   size={14}
-                  className={`shrink-0 ${isAdminLogin ? "text-amber-100" : "text-amber-400"}`}
+                  className={`shrink-0 ${isAdminLogin ? "text-amber-100" : "text-amber-600"}`}
                 />
                 Admin Login
               </button>
             </div>
           </div>
 
-          <div className="w-full max-w-lg mx-auto mt-6 sm:mt-8 pb-6 overflow-hidden">
-            <div
-              style={{
-                transition: "transform 600ms cubic-bezier(0.22, 1, 0.36, 1)",
-                transform: isAdminLogin ? "translateX(-50%)" : "translateX(0%)",
-              }}
-              className="w-[200%] flex items-start will-change-transform"
-            >
-              {/* SLIDE 1: STANDARD USER PORTAL */}
+          <div className="w-full max-w-xl mx-auto mt-5 sm:mt-6 bg-[#FFFFFF] rounded-2xl sm:rounded-3xl border border-[#E2E8F0] shadow-[0_24px_60px_-15px_rgba(15,23,42,0.12)] p-5 sm:p-8 overflow-hidden">
+            <div className="w-full overflow-hidden">
               <div
-                aria-hidden={isAdminLogin}
-                className={`w-1/2 px-1 transition-all duration-500 ${
-                  isAdminLogin
-                    ? "opacity-25 scale-[0.97] pointer-events-none"
-                    : "opacity-100 scale-100"
-                }`}
+                style={{
+                  transition: "transform 480ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  transform: isAdminLogin ? "translateX(-50%)" : "translateX(0%)",
+                }}
+                className="w-[200%] flex items-start will-change-transform"
               >
-                <div className="mb-4 sm:mb-5 px-3.5 py-2.5 rounded-2xl bg-slate-900/90 border border-slate-700/80 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-200">
-                    <Users size={15} className="text-indigo-400 shrink-0" />
+                {/* SLIDE 1: STANDARD USER PORTAL */}
+                <div
+                  aria-hidden={isAdminLogin}
+                  className={`w-1/2 transition-opacity duration-300 ${
+                    isAdminLogin
+                      ? "opacity-0 invisible h-0 overflow-hidden pointer-events-none select-none"
+                      : "opacity-100 visible"
+                  }`}
+                >
+                <div className="mb-4 sm:mb-5 px-3.5 py-2.5 rounded-2xl bg-slate-50 border border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-[#0F172A]">
+                    <Users size={15} className="text-[#4F46E5] shrink-0" />
                     <span>Only {regStatus.max_users || 30} users for now can register</span>
                   </div>
                   <span
                     className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full border ${
                       regStatus.registered_count === null
-                        ? "bg-slate-800 text-slate-400 border-slate-700"
+                        ? "bg-slate-100 text-slate-500 border-slate-200"
                         : regStatus.is_full
-                        ? "bg-rose-500/15 text-rose-300 border-rose-400/40"
-                        : "bg-emerald-500/15 text-emerald-300 border-emerald-400/35"
+                        ? "bg-rose-100 text-rose-700 border-rose-200"
+                        : "bg-[#DCFCE7] text-emerald-800 border-emerald-200"
                     }`}
                   >
                     {regStatus.registered_count !== null
@@ -2834,15 +2937,15 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="mb-6 sm:mb-7">
-                  <h2 className="text-2xl sm:text-3xl md:text-4xl font-extrabold text-slate-900 tracking-tight">
+                <div className="mb-5 sm:mb-6">
+                  <h2 className="text-2xl sm:text-3xl font-extrabold text-[#0F172A] tracking-tight">
                     {isRegister
                       ? "Create Your Account"
                       : isForgot
                       ? "Reset Password"
                       : "Welcome Back"}
                   </h2>
-                  <p className="text-sm sm:text-base text-slate-500 mt-1.5 sm:mt-2">
+                  <p className="text-sm sm:text-base text-[#475569] mt-1.5">
                     {isRegister
                       ? "Set up your personal workspace to start tracking jobs."
                       : isForgot
@@ -2852,13 +2955,13 @@ export default function App() {
                 </div>
 
                 {!isForgot && (
-                  <div className="relative grid grid-cols-2 bg-slate-200/80 p-1.5 rounded-2xl mb-5 sm:mb-6">
+                  <div className="relative grid grid-cols-2 bg-slate-100 border border-[#E2E8F0] p-1.5 rounded-2xl mb-5 sm:mb-6">
                     <div
                       style={{
                         transition: "transform 420ms cubic-bezier(0.22, 1, 0.36, 1)",
                         transform: isRegister ? "translateX(100%)" : "translateX(0%)",
                       }}
-                      className="absolute top-1.5 left-1.5 bottom-1.5 w-[calc(50%-6px)] bg-white rounded-xl shadow-sm pointer-events-none"
+                      className="absolute top-1.5 left-1.5 bottom-1.5 w-[calc(50%-6px)] bg-white rounded-xl shadow-xs border border-slate-200/80 pointer-events-none"
                     />
                     <button
                       type="button"
@@ -2869,10 +2972,10 @@ export default function App() {
                         setAuthError("");
                         setAuthSuccess("");
                       }}
-                      className={`relative z-10 py-2.5 sm:py-3 text-sm sm:text-base font-bold rounded-xl flex items-center justify-center gap-2 transition-colors duration-300 ${
+                      className={`relative z-10 py-2.5 text-sm sm:text-base font-bold rounded-xl flex items-center justify-center gap-2 transition-colors duration-300 cursor-pointer ${
                         authView === "user-login"
-                          ? "text-indigo-600"
-                          : "text-slate-600 hover:text-slate-900"
+                          ? "text-[#4F46E5]"
+                          : "text-[#475569] hover:text-[#0F172A]"
                       }`}
                     >
                       <LogIn size={18} /> Sign In
@@ -2886,10 +2989,10 @@ export default function App() {
                         setAuthError("");
                         setAuthSuccess("");
                       }}
-                      className={`relative z-10 py-2.5 sm:py-3 text-sm sm:text-base font-bold rounded-xl flex items-center justify-center gap-2 transition-colors duration-300 ${
+                      className={`relative z-10 py-2.5 text-sm sm:text-base font-bold rounded-xl flex items-center justify-center gap-2 transition-colors duration-300 cursor-pointer ${
                         authView === "user-register"
-                          ? "text-indigo-600"
-                          : "text-slate-600 hover:text-slate-900"
+                          ? "text-[#4F46E5]"
+                          : "text-[#475569] hover:text-[#0F172A]"
                       }`}
                     >
                       <UserPlus size={18} /> Register
@@ -2944,7 +3047,7 @@ export default function App() {
                                 Create New Password
                               </label>
                               <span className="text-[11px] sm:text-xs text-slate-500">
-                                Hold eye icon to reveal
+                                Click eye icon to show/hide
                               </span>
                             </div>
                             <HoldPasswordInput
@@ -3013,7 +3116,7 @@ export default function App() {
                                 {isRegister ? "Create Password" : "Password"}
                               </label>
                               <span className="text-[11px] sm:text-xs text-slate-500">
-                                Hold eye icon to reveal
+                                Click eye icon to show/hide
                               </span>
                             </div>
                             <HoldPasswordInput
@@ -3029,7 +3132,53 @@ export default function App() {
                             />
 
                             {isRegister && (
-                              <PasswordStrengthChecklist password={authForm.password} />
+                              <>
+                                <PasswordStrengthChecklist password={authForm.password} />
+
+                                <div className="mt-4">
+                                  <div className="flex flex-wrap items-center justify-between gap-1 mb-2">
+                                    <label className="block text-sm font-bold text-[#0F172A]">
+                                      Confirm Password
+                                    </label>
+                                    <span className="text-[11px] sm:text-xs text-[#475569]">
+                                      Click eye icon to show/hide
+                                    </span>
+                                  </div>
+                                  <HoldPasswordInput
+                                    placeholder="Enter your password again"
+                                    minLength={12}
+                                    value={authForm.confirm_password}
+                                    onChange={(e) =>
+                                      setAuthForm({
+                                        ...authForm,
+                                        confirm_password: e.target.value,
+                                      })
+                                    }
+                                    className={`w-full rounded-2xl pl-4 pr-12 py-3 sm:py-3.5 text-sm sm:text-base text-[#0F172A] bg-white focus:outline-none transition ${
+                                      registerPasswordsMismatch
+                                        ? "border-2 border-[#DC2626] ring-2 ring-rose-500/15"
+                                        : registerPasswordsMatch
+                                        ? "border-2 border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                                        : "border border-slate-300 focus:ring-2 focus:ring-[#4F46E5]"
+                                    }`}
+                                  />
+                                  {registerPasswordsMismatch && (
+                                    <p className="mt-1.5 text-xs font-bold text-[#DC2626] flex items-start gap-1.5">
+                                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                                      <span>
+                                        Passwords do not match. Please ensure it matches the
+                                        password entered above.
+                                      </span>
+                                    </p>
+                                  )}
+                                  {registerPasswordsMatch && (
+                                    <p className="mt-1.5 text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                                      <CheckCircle size={14} className="shrink-0" />
+                                      <span>Passwords match</span>
+                                    </p>
+                                  )}
+                                </div>
+                              </>
                             )}
 
                             {authView === "user-login" && (
@@ -3077,8 +3226,8 @@ export default function App() {
                         disabled={isSubmitDisabled}
                         className={`w-full py-3.5 sm:py-4 rounded-2xl text-sm sm:text-base font-bold transition shadow-lg flex items-center justify-center gap-2 ${
                           isSubmitDisabled
-                            ? "bg-slate-800 text-slate-300 border border-slate-700 cursor-not-allowed shadow-none"
-                            : "bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/20 cursor-pointer"
+                            ? "bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed shadow-none"
+                            : "bg-[#4F46E5] hover:bg-[#4338CA] text-white shadow-indigo-500/25 cursor-pointer"
                         }`}
                       >
                         {authLoading
@@ -3114,16 +3263,16 @@ export default function App() {
                 {!isAdminLogin && isRegister && !otpStep && regStatus.is_full && showAccessRequestBox && (
                   <form
                     onSubmit={handleSubmitAccessRequest}
-                    className="mt-4 p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-700/90 space-y-3"
+                    className="mt-4 p-4 sm:p-5 rounded-2xl bg-slate-50 border border-[#E2E8F0] space-y-3"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-extrabold text-slate-100">
+                      <h3 className="text-sm font-extrabold text-[#0F172A]">
                         Request Account Access
                       </h3>
                       <button
                         type="button"
                         onClick={() => setShowAccessRequestBox(false)}
-                        className="text-xs font-semibold text-slate-400 hover:text-slate-200 cursor-pointer"
+                        className="text-xs font-semibold text-[#475569] hover:text-[#0F172A] cursor-pointer"
                       >
                         Close
                       </button>
@@ -3134,14 +3283,14 @@ export default function App() {
                         placeholder="Your name (optional)"
                         value={accessReqName}
                         onChange={(e) => setAccessReqName(e.target.value)}
-                        className="w-full border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-100 bg-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
+                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-[#0F172A] bg-white placeholder:text-slate-400 focus:outline-none focus:border-[#4F46E5]"
                       />
                       <input
                         type="email"
                         placeholder="Your email (optional)"
                         value={accessReqEmail}
                         onChange={(e) => setAccessReqEmail(e.target.value)}
-                        className="w-full border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-100 bg-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
+                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-[#0F172A] bg-white placeholder:text-slate-400 focus:outline-none focus:border-[#4F46E5]"
                       />
                     </div>
                     <textarea
@@ -3150,14 +3299,14 @@ export default function App() {
                       placeholder="Write a short note to the administrator requesting account access..."
                       value={accessReqNote}
                       onChange={(e) => setAccessReqNote(e.target.value)}
-                      className="w-full border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-100 bg-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400 resize-none"
+                      className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-[#0F172A] bg-white placeholder:text-slate-400 focus:outline-none focus:border-[#4F46E5] resize-none"
                     />
                     {accessReqFeedback.text && (
                       <div
                         className={`p-3 rounded-xl text-xs font-semibold border ${
                           accessReqFeedback.type === "success"
-                            ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-200"
-                            : "bg-rose-500/15 border-rose-400/35 text-rose-200"
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                            : "bg-rose-50 border-rose-200 text-rose-700"
                         }`}
                       >
                         {accessReqFeedback.text}
@@ -3166,7 +3315,7 @@ export default function App() {
                     <button
                       type="submit"
                       disabled={accessReqSending}
-                      className="w-full py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-indigo-600 hover:bg-indigo-500 text-white transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                      className="w-full py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-[#4F46E5] hover:bg-[#4338CA] text-white transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                     >
                       <Send size={14} />
                       {accessReqSending ? "Sending Note..." : "Send Note"}
@@ -3178,10 +3327,10 @@ export default function App() {
               {/* SLIDE 2: ADMINISTRATOR SIGN-IN PORTAL */}
               <div
                 aria-hidden={!isAdminLogin}
-                className={`w-1/2 px-1 transition-all duration-500 ${
+                className={`w-1/2 transition-opacity duration-300 ${
                   isAdminLogin
-                    ? "opacity-100 scale-100"
-                    : "opacity-25 scale-[0.97] pointer-events-none"
+                    ? "opacity-100 visible"
+                    : "opacity-0 invisible h-0 overflow-hidden pointer-events-none select-none"
                 }`}
               >
                 <div className="mb-6 sm:mb-7">
@@ -3208,7 +3357,7 @@ export default function App() {
                   <form onSubmit={handleAuthSubmit} className="space-y-4 sm:space-y-5">
                     {otpStep ? (
                       <div className="space-y-4 sm:space-y-5">
-                        <div className="p-3.5 sm:p-4 rounded-2xl border text-xs sm:text-sm font-medium bg-amber-950/50 border-amber-500/40 text-amber-200">
+                        <div className="p-3.5 sm:p-4 rounded-2xl border text-xs sm:text-sm font-medium bg-amber-50 border-amber-200 text-amber-900">
                           {otpMessage}
                         </div>
 
@@ -3262,7 +3411,7 @@ export default function App() {
                               Administrator Password
                             </label>
                             <span className="text-[11px] sm:text-xs text-slate-500">
-                              Hold eye icon to reveal
+                              Click eye icon to show/hide
                             </span>
                           </div>
                           <HoldPasswordInput
@@ -3306,14 +3455,15 @@ export default function App() {
                   </form>
                 )}
               </div>
+              </div>
             </div>
           </div>
 
-          <div className="text-center text-xs text-slate-400 space-y-1">
+          <div className="mt-5 text-center text-xs text-[#475569] space-y-1">
             <div>Encrypted Multi-User Workspace - Isolated CVs &amp; Job Pipelines</div>
             {/* Optional future LinkedIn URL slot for creator credit */}
-            <div className="text-[11px] font-medium tracking-wide text-slate-500">
-              Created by <span className="text-slate-300 font-semibold">Ali</span>
+            <div className="text-[11px] font-medium tracking-wide text-slate-600">
+              Created by <span className="text-[#0F172A] font-bold">Ali</span>
             </div>
           </div>
         </div>
@@ -3323,7 +3473,8 @@ export default function App() {
 
   // --- AUTHENTICATED WORKSPACE ---
   const isAdminUser = user.role === "admin";
-  const isAutoTimerEnabled = settings ? settings.auto_search_enabled !== false : true;
+  const isTimerLoaded = Boolean(settings);
+  const isAutoTimerEnabled = Boolean(settings?.auto_search_enabled) && scanIntervalSec > 0;
   const settingsPwdValid = evaluatePasswordRules(pwdForm.new_password).isValid;
   const settingsPwdMatch =
     pwdForm.new_password.length > 0 && pwdForm.new_password === pwdForm.confirm_password;
@@ -3336,485 +3487,758 @@ export default function App() {
     ? settings.non_it_role_levels
     : ["regular", "freshers_internships"];
 
-  return (
-    <div className="jh-dark min-h-[100dvh] flex flex-col bg-[#090d16] text-slate-200 relative">
-      {/* TOP HORIZONTAL NAVIGATION BAR (DESKTOP + MOBILE) */}
-      <header className="sticky top-0 z-30 w-full bg-[#0d1321]/95 backdrop-blur-md border-b border-slate-800/90">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-3">
-          {/* LEFT: BRAND + DESKTOP NAV */}
-          <div className="flex items-center gap-4 min-w-0">
-            <button
-              type="button"
-              onClick={() => selectTab(isAdminUser ? "admin" : "jobs")}
-              className="flex items-center gap-2.5 shrink-0 cursor-pointer text-left"
-            >
-              <BrandLogoMark isAdmin={isAdminUser} size="sm" />
-              <span className="text-base font-extrabold tracking-tight text-white">
-                JobHunter{" "}
-                <span className={isAdminUser ? "text-amber-400" : "text-indigo-400"}>AI</span>
-              </span>
-            </button>
+  const hasFloatingSaveBar =
+    Boolean(settings) && ["ai", "email", "whatsapp", "settings"].includes(activeTab);
 
-            <nav className="hidden lg:flex items-center gap-1">
-              {isAdminUser && (
-                <button
-                  type="button"
-                  onClick={() => selectTab("admin")}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    activeTab === "admin"
-                      ? "bg-amber-500/20 text-amber-300 border border-amber-400/35"
-                      : "text-slate-400 hover:text-amber-300 hover:bg-slate-800/70"
-                  }`}
-                >
-                  <Shield size={14} />
-                  Admin
-                </button>
-              )}
+  const navItems = [
+    ...(isAdminUser
+      ? [{ id: "admin", label: "Admin Portal", icon: Shield, accent: "amber" }]
+      : []),
+    { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+    { id: "cvs", label: "Upload CV", icon: Upload, badge: cvs.length },
+    { id: "jobs", label: "Job List", icon: Search, badge: jobs.length },
+    { id: "ai", label: "AI & Sources", icon: Cpu },
+    { id: "email", label: "Email & WhatsApp Alerts", icon: Mail },
+    { id: "logs", label: "Scan History", icon: Activity },
+    { id: "account", label: "Account Settings", icon: UserCog },
+  ];
 
-              <button
-                type="button"
-                onClick={() => selectTab("jobs")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                  activeTab === "jobs"
-                    ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                    : "text-slate-400 hover:text-white hover:bg-slate-800/70"
-                }`}
-              >
-                <Briefcase size={14} />
-                Discover
-                <span className="ml-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                  {jobs.length}
-                </span>
-              </button>
+  const activeNavMeta = navItems.find((item) => item.id === activeTab) || {
+    label: "Dashboard",
+  };
+  const topDashboardJobs = [...jobs]
+    .sort((a, b) => (b.match_score || 0) - (a.match_score || 0))
+    .slice(0, 4);
 
-              <button
-                type="button"
-                onClick={() => selectTab("cvs")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                  activeTab === "cvs"
-                    ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                    : "text-slate-400 hover:text-white hover:bg-slate-800/70"
-                }`}
-              >
-                <FileText size={14} />
-                CVs
-                <span className="ml-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                  {cvs.length}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => selectTab("settings")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                  activeTab === "settings"
-                    ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                    : "text-slate-400 hover:text-white hover:bg-slate-800/70"
-                }`}
-              >
-                <Settings size={14} />
-                Sources &amp; Alerts
-              </button>
-
-              <button
-                type="button"
-                onClick={() => selectTab("logs")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                  activeTab === "logs"
-                    ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                    : "text-slate-400 hover:text-white hover:bg-slate-800/70"
-                }`}
-              >
-                <Activity size={14} />
-                Logs
-              </button>
-            </nav>
-          </div>
-
-          {/* RIGHT: COMPACT AUTO-SCAN TIMER + SCAN ACTIONS + AVATAR + MOBILE HAMBURGER */}
-          <div className="flex items-center gap-2 shrink-0">
-            {/* Compact Desktop Auto-Scan Control */}
-            <div className="hidden xl:flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-xl px-2.5 py-1">
-              <Timer
-                size={13}
-                className={isAutoTimerEnabled ? "text-emerald-400 shrink-0" : "text-slate-500 shrink-0"}
-              />
-              <span
-                className={`font-mono text-xs font-bold tracking-wider ${
-                  isAutoTimerEnabled ? "text-emerald-400" : "text-slate-500"
-                }`}
-                title={
-                  isAutoTimerEnabled
-                    ? `Next auto-scan in ${formatCountdown(secondsLeft)}`
-                    : "Auto-scan is Off"
-                }
-              >
-                {isAutoTimerEnabled ? formatCountdown(secondsLeft) : "OFF"}
-              </span>
-              <select
-                aria-label="Auto-scan interval"
-                value={timerIntervalDraft}
-                onChange={(e) => setTimerIntervalDraft(Number(e.target.value))}
-                className="bg-slate-950 border border-slate-700/80 rounded-lg px-2 py-1 text-[11px] font-bold text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-              >
-                {INTERVAL_OPTIONS.map((opt) => (
-                  <option key={opt.seconds} value={opt.seconds}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={savingTimer}
-                onClick={handleSaveTimerSetting}
-                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-slate-200 border border-slate-700 transition cursor-pointer disabled:opacity-50"
-              >
-                {savingTimer ? "..." : "Save"}
-              </button>
-            </div>
-
-            {/* Compact Force Refresh Toggle (Desktop — Admin Only) */}
-            {isAdminUser && (
-              <label
-                title="Bypass 18h cache on manual scan"
-                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-[11px] font-bold text-slate-300 hover:text-white cursor-pointer select-none"
-              >
-                <input
-                  type="checkbox"
-                  checked={forceRefreshScan}
-                  onChange={(e) => setForceRefreshScan(e.target.checked)}
-                  className="w-3.5 h-3.5 rounded accent-emerald-500 cursor-pointer"
-                />
-                <span>Force</span>
-              </label>
-            )}
-
-            {/* Primary Scan Action */}
-            <button
-              type="button"
-              onClick={() => handleRunAgent(false)}
-              disabled={agentRunning}
-              className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl text-xs font-extrabold transition shadow-sm disabled:opacity-60 cursor-pointer"
-            >
-              <Play size={13} className={agentRunning ? "animate-spin" : ""} />
-              <span>{agentRunning ? "Scanning..." : "Scan"}</span>
-            </button>
-
-            {/* Compact Mobile Timer Readout */}
-            <span
-              className={`lg:hidden font-mono text-[11px] font-bold px-2 py-1 rounded-lg border ${
-                isAutoTimerEnabled
-                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/25"
-                  : "bg-slate-900 text-slate-500 border-slate-800"
-              }`}
-            >
-              {isAutoTimerEnabled ? formatCountdown(secondsLeft) : "OFF"}
-            </span>
-
-            {/* Profile Avatar Button (Desktop) */}
-            <button
-              type="button"
-              onClick={() => selectTab("account")}
-              title={`${user.full_name} — Account & Security`}
-              className={`hidden lg:inline-flex items-center gap-2 pl-1 pr-2.5 py-1 rounded-xl border transition cursor-pointer ${
-                activeTab === "account"
-                  ? "bg-slate-800 border-indigo-400/50"
-                  : "bg-slate-900/80 border-slate-800 hover:border-slate-700"
-              }`}
-            >
-              <UserAvatar user={user} src={profileAvatar} size="sm" />
-              <span className="text-xs font-bold text-slate-200 max-w-[96px] truncate">
-                {user.full_name}
-              </span>
-            </button>
-
-            {/* Mobile Hamburger Menu Button (3 lines) */}
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 transition cursor-pointer"
-              aria-label="Open navigation menu"
-            >
-              <Menu size={20} />
-            </button>
+  // Gate the main workspace completely behind the full-screen OnboardingWizard
+  // until the user (regular or admin) finishes or skips setup (zero dashboard flash on login/load).
+  if (user?.onboarding_completed === false) {
+    if (!settings) {
+      return (
+        <div
+          className="min-h-[100dvh] flex flex-col items-center justify-center p-6 text-slate-800"
+          style={{
+            background:
+              "linear-gradient(145deg, #E0F2FE 0%, #BAE6FD 42%, #ECFDF5 78%, #E0F2FE 100%)",
+          }}
+        >
+          <div className="bg-white/95 rounded-3xl border border-sky-200/80 shadow-xl px-8 py-7 flex flex-col items-center gap-3">
+            <RefreshCw size={24} className="text-sky-600 animate-spin" />
+            <p className="text-sm font-extrabold text-slate-900">Preparing your setup...</p>
           </div>
         </div>
-      </header>
+      );
+    }
 
-      {/* MOBILE DRAWER BACKDROP */}
-      {mobileMenuOpen && (
-        <div
-          onClick={() => setMobileMenuOpen(false)}
-          className="fixed inset-0 bg-black/70 backdrop-blur-xs z-40 lg:hidden"
-        />
-      )}
+    return (
+      <OnboardingWizard
+        user={user}
+        settings={settings}
+        cvs={cvs}
+        buildSettingsPayload={buildSettingsPayload}
+        initialAvatar={profileAvatar}
+        onAvatarChange={(nextAvatar) => setProfileAvatar(nextAvatar)}
+        onComplete={async ({ skipped, savedLabels = [] } = {}) => {
+          setUser((prev) => (prev ? { ...prev, onboarding_completed: true } : prev));
+          await loadAll();
+          if (skipped && savedLabels.length > 0) {
+            showToast(
+              "success",
+              `Setup skipped — your saved progress (${savedLabels.join(", ")}) was kept.`
+            );
+          } else if (!skipped) {
+            showToast("success", "Setup complete! Welcome to your JobHunter AI workspace.");
+          }
+        }}
+      />
+    );
+  }
 
-      {/* FLOATING POP-UP TOAST NOTIFICATION */}
-      {toast && (
-        <div
-          key={toast.id}
-          role="status"
-          aria-live="polite"
-          className={`fixed ${
-            activeTab === "settings" && settings
-              ? "bottom-20 sm:bottom-24"
-              : "bottom-4 sm:bottom-6"
-          } left-4 right-4 sm:left-auto sm:right-6 z-[60] max-w-md sm:w-auto sm:min-w-[320px] rounded-2xl shadow-2xl border px-4 py-3.5 sm:px-5 sm:py-4 flex items-start gap-3 backdrop-blur-md transition-all duration-300 ${
-            toast.type === "error"
-              ? "bg-rose-600/95 border-rose-400 text-white shadow-rose-900/30"
-              : "bg-emerald-600/95 border-emerald-400 text-white shadow-emerald-900/30"
-          }`}
-        >
-          <div className="p-1.5 sm:p-2 rounded-xl bg-white/20 shrink-0 mt-0.5">
-            {toast.type === "error" ? <AlertTriangle size={18} /> : <CheckCircle size={18} />}
-          </div>
-          <div className="flex-1 min-w-0">
-            <p className="text-[11px] sm:text-xs font-extrabold uppercase tracking-wider text-white/85">
-              {toast.type === "error" ? "Action Required / Error" : "Success"}
-            </p>
-            <p className="text-xs sm:text-sm font-bold text-white leading-snug mt-0.5 break-words">
-              {toast.message}
-            </p>
-          </div>
+  return (
+    <div className="jh-light min-h-[100dvh] flex bg-transparent text-slate-900 relative overflow-x-clip">
+      <WebAmbientBackdrop variant={activeTab === "dashboard" ? "light" : "tinted"} />
+
+      {/* DESKTOP LEFT SIDEBAR (CRISP OFF-WHITE — NO UPGRADE / GO PRO CARDS) */}
+      <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 sticky top-0 h-[100dvh] bg-[#FCFDFF]/95 backdrop-blur-xl border-r border-slate-200/85 z-30 shadow-[4px_0_24px_rgba(15,23,42,0.04)]">
+        <div className="h-16 px-5 flex items-center border-b border-slate-200/80">
           <button
             type="button"
-            onClick={() => setToast(null)}
-            className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white transition shrink-0"
-            title="Dismiss notification"
+            onClick={() => selectTab(isAdminUser ? "admin" : "dashboard")}
+            className="flex items-center gap-2.5 cursor-pointer text-left"
           >
-            <X size={16} />
+            <BrandLogoMark isAdmin={isAdminUser} size="sm" />
+            <div className="leading-tight">
+              <span className="text-base font-extrabold tracking-tight text-slate-900 block">
+                JobHunter{" "}
+                <span className={isAdminUser ? "text-amber-600" : "text-indigo-600"}>AI</span>
+              </span>
+              <span className="text-[11px] font-semibold text-slate-500">
+                {isAdminUser ? "Admin Workspace" : "Smart Job Assistant"}
+              </span>
+            </div>
           </button>
         </div>
-      )}
 
-      {/* RESPONSIVE MOBILE SLIDE-OUT DRAWER (< lg) */}
-      <aside
-        className={`fixed inset-y-0 right-0 z-50 w-[300px] max-w-[85vw] h-[100dvh] bg-[#0d1321] text-slate-100 flex flex-col justify-between p-5 border-l border-slate-800 select-none shadow-2xl overflow-y-auto transition-transform duration-300 ease-out lg:hidden ${
-          mobileMenuOpen ? "translate-x-0" : "translate-x-full"
-        }`}
-      >
-        <div>
-          <div className="flex items-center justify-between gap-3 pb-4 border-b border-slate-800">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <UserAvatar user={user} src={profileAvatar} size="md" />
-              <div className="min-w-0">
-                <p className="text-sm font-bold text-white truncate flex items-center gap-1.5">
-                  {user.full_name}
-                  {isAdminUser && (
-                    <span className="text-[10px] px-1.5 py-0.5 bg-amber-500/20 text-amber-300 rounded font-extrabold uppercase shrink-0">
-                      Admin
-                    </span>
-                  )}
-                </p>
-                <p className="text-xs text-slate-400 truncate">{user.email}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(false)}
-              className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 shrink-0"
-              aria-label="Close navigation menu"
-            >
-              <X size={18} />
-            </button>
-          </div>
-
-          <nav className="mt-4 space-y-1.5">
-            {isAdminUser && (
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.id;
+            const isAmber = item.accent === "amber";
+            return (
               <button
+                key={item.id}
                 type="button"
-                onClick={() => selectTab("admin")}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
-                  activeTab === "admin"
-                    ? "bg-amber-500/20 text-amber-300 border border-amber-400/35"
-                    : "text-amber-300/80 hover:bg-slate-800/80"
+                onClick={() => selectTab(item.id)}
+                className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
+                  isActive
+                    ? isAmber
+                      ? "bg-amber-50 text-amber-800 border border-amber-200 shadow-xs"
+                      : "bg-indigo-50 text-indigo-700 border border-indigo-200/90 shadow-xs"
+                    : "text-slate-600 hover:bg-slate-100/85 hover:text-slate-900 border border-transparent"
                 }`}
               >
-                <Shield size={18} className="shrink-0" />
-                Admin Portal
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon
+                    size={17}
+                    className={
+                      isActive
+                        ? isAmber
+                          ? "text-amber-600 shrink-0"
+                          : "text-indigo-600 shrink-0"
+                        : "text-slate-400 shrink-0"
+                    }
+                  />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {typeof item.badge === "number" && (
+                  <span
+                    className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                      isActive
+                        ? "bg-indigo-600 text-white"
+                        : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
               </button>
-            )}
+            );
+          })}
+        </nav>
 
-            <button
-              type="button"
-              onClick={() => selectTab("jobs")}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
-                activeTab === "jobs"
-                  ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                  : "text-slate-300 hover:bg-slate-800/80"
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                <Briefcase size={18} className="shrink-0" />
-                Discovered Jobs
-              </span>
-              <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                {jobs.length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectTab("cvs")}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
-                activeTab === "cvs"
-                  ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                  : "text-slate-300 hover:bg-slate-800/80"
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                <FileText size={18} className="shrink-0" />
-                My CVs &amp; Skills
-              </span>
-              <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                {cvs.length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectTab("settings")}
-              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
-                activeTab === "settings"
-                  ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                  : "text-slate-300 hover:bg-slate-800/80"
-              }`}
-            >
-              <Settings size={18} className="shrink-0" />
-              Sources &amp; Alerts
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectTab("logs")}
-              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
-                activeTab === "logs"
-                  ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                  : "text-slate-300 hover:bg-slate-800/80"
-              }`}
-            >
-              <Activity size={18} className="shrink-0" />
-              Agent Activity Logs
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectTab("account")}
-              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
-                activeTab === "account"
-                  ? "bg-indigo-500/20 text-indigo-300 border border-indigo-400/35"
-                  : "text-slate-300 hover:bg-slate-800/80"
-              }`}
-            >
-              <UserCog size={18} className="shrink-0" />
-              Account &amp; Security
-            </button>
-          </nav>
-        </div>
-
-        <div className="space-y-3 mt-6 pt-4 border-t border-slate-800">
-          <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3 space-y-2">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-300">
-              <span className="flex items-center gap-1.5">
-                <Timer size={14} className="text-emerald-400" />
-                Auto-Scan Timer
-              </span>
-              <span className="font-mono text-emerald-400">
-                {isAutoTimerEnabled ? formatCountdown(secondsLeft) : "OFF"}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={timerIntervalDraft}
-                onChange={(e) => setTimerIntervalDraft(Number(e.target.value))}
-                className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-100"
-              >
-                {INTERVAL_OPTIONS.map((opt) => (
-                  <option key={opt.seconds} value={opt.seconds}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={savingTimer}
-                onClick={handleSaveTimerSetting}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white transition disabled:opacity-50"
-              >
-                {savingTimer ? "..." : "Save"}
-              </button>
-            </div>
-            {isAdminUser && (
-              <label className="flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none pt-0.5">
-                <input
-                  type="checkbox"
-                  checked={forceRefreshScan}
-                  onChange={(e) => setForceRefreshScan(e.target.checked)}
-                  className="w-3.5 h-3.5 rounded accent-emerald-500"
-                />
-                <span>Force Refresh (Bypass 18h Cache)</span>
-              </label>
-            )}
-          </div>
-
+        <div className="p-3.5 border-t border-slate-200/80 space-y-2.5 bg-slate-50/70">
           <button
             type="button"
-            onClick={() => {
-              setMobileMenuOpen(false);
-              handleRunAgent(false);
-            }}
-            disabled={agentRunning}
-            className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white py-2.5 px-4 rounded-xl text-sm font-extrabold transition disabled:opacity-60"
+            onClick={() => selectTab("account")}
+            className="w-full flex items-center gap-2.5 p-2 rounded-xl bg-white border border-slate-200/90 hover:border-indigo-300 transition cursor-pointer text-left"
           >
-            <Play size={16} className={agentRunning ? "animate-spin" : ""} />
-            {agentRunning ? "Scanning..." : "Scan Jobs Now"}
+            <UserAvatar user={user} src={profileAvatar} size="sm" />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-bold text-slate-900 truncate">{user.full_name}</p>
+              <p className="text-[11px] text-slate-500 truncate">{user.email}</p>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-600 hover:text-rose-600 hover:bg-rose-50 border border-slate-200/80 bg-white transition cursor-pointer"
+          >
+            <LogOut size={14} />
+            Sign Out
           </button>
         </div>
       </aside>
 
-      {/* MAIN CONTENT CANVAS */}
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 md:px-8 py-5 sm:py-6 space-y-5 sm:space-y-6">
-        {/* KPI SUMMARY CARDS — SHOWN ONLY ON MAIN DISCOVER VIEW */}
-        {activeTab === "jobs" && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4">
-            <StatCard
-              label="Total Discovered"
-              value={stats.total_jobs || 0}
-              icon={<Briefcase size={18} className="text-indigo-400" />}
-            />
-            <StatCard
-              label="Strong Matches"
-              value={stats.matched_jobs || 0}
-              highlight
-              icon={<TrendingUp size={18} className="text-white" />}
-            />
-            <StatCard
-              label="Fresher / Intern"
-              value={stats.fresher_friendly || 0}
-              icon={<GraduationCap size={18} className="text-purple-400" />}
-            />
-            <StatCard
-              label="Saved Jobs"
-              value={stats.saved_jobs || 0}
-              icon={<Bookmark size={18} className="text-amber-400" />}
-            />
-            <StatCard
-              label="Applied"
-              value={stats.applied_jobs || 0}
-              icon={<Award size={18} className="text-emerald-400" />}
-            />
-            <StatCard
-              label="Active CVs"
-              value={stats.uploaded_cvs || 0}
-              icon={<FolderCheck size={18} className="text-sky-400" />}
-            />
+      {/* RIGHT CONTENT SHELL */}
+      <div className="flex-1 min-w-0 flex flex-col relative z-10">
+        {/* TOP UTILITY BAR (DESKTOP + MOBILE) */}
+        <header className="sticky top-0 z-20 w-full bg-white/85 backdrop-blur-md border-b border-slate-200/85">
+          <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+            {/* LEFT: MOBILE BRAND OR DESKTOP SECTION TITLE */}
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => selectTab(isAdminUser ? "admin" : "dashboard")}
+                className="flex lg:hidden items-center gap-2 shrink-0 cursor-pointer text-left"
+              >
+                <BrandLogoMark isAdmin={isAdminUser} size="sm" />
+                <span className="text-base font-extrabold tracking-tight text-slate-900">
+                  JobHunter{" "}
+                  <span className={isAdminUser ? "text-amber-600" : "text-indigo-600"}>AI</span>
+                </span>
+              </button>
+              <div className="hidden lg:flex items-center gap-2.5 min-w-0">
+                <h1 className="text-lg font-extrabold tracking-tight text-slate-900 truncate">
+                  {activeNavMeta.label}
+                </h1>
+                {isAdminUser && (
+                  <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                    Admin
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* RIGHT: COMPACT AUTO-SCAN TIMER + SCAN ACTIONS + MOBILE HAMBURGER */}
+            <div className="flex items-center gap-2 shrink-0">
+              {isTimerLoaded && (
+                <div className="hidden xl:flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
+                  <Timer
+                    size={13}
+                    className={
+                      isAutoTimerEnabled ? "text-emerald-600 shrink-0" : "text-slate-400 shrink-0"
+                    }
+                  />
+                  <span
+                    className={`font-mono text-xs font-bold tracking-wider ${
+                      isAutoTimerEnabled ? "text-emerald-700" : "text-slate-500"
+                    }`}
+                    title={
+                      isAutoTimerEnabled
+                        ? `Next auto-scan in ${formatCountdown(secondsLeft)}`
+                        : "Auto-scan is Off"
+                    }
+                  >
+                    {isAutoTimerEnabled ? formatCountdown(secondsLeft) : "OFF"}
+                  </span>
+                  <select
+                    aria-label="Auto-scan interval"
+                    value={timerIntervalDraft}
+                    onChange={(e) => setTimerIntervalDraft(Number(e.target.value))}
+                    className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-[11px] font-bold text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  >
+                    {INTERVAL_OPTIONS.map((opt) => (
+                      <option key={opt.seconds} value={opt.seconds}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={savingTimer}
+                    onClick={handleSaveTimerSetting}
+                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-[11px] font-bold text-slate-700 border border-slate-200 transition cursor-pointer disabled:opacity-50"
+                  >
+                    {savingTimer ? "..." : "Save"}
+                  </button>
+                </div>
+              )}
+
+              {/* Compact Force Refresh Toggle (Desktop — Admin Only) */}
+              {isAdminUser && (
+                <label
+                  title="Bypass 18h cache on manual scan"
+                  className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer select-none"
+                >
+                  <input
+                    type="checkbox"
+                    checked={forceRefreshScan}
+                    onChange={(e) => setForceRefreshScan(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded accent-emerald-600 cursor-pointer"
+                  />
+                  <span>Force</span>
+                </label>
+              )}
+
+              {/* Primary Scan Action */}
+              <button
+                type="button"
+                onClick={() => handleRunAgent(false)}
+                disabled={agentRunning}
+                className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-xl text-xs font-extrabold transition shadow-sm disabled:opacity-60 cursor-pointer"
+              >
+                <Play size={13} className={agentRunning ? "animate-spin" : ""} />
+                <span>{agentRunning ? "Scanning..." : "Scan Jobs"}</span>
+              </button>
+
+              {/* Compact Mobile Timer Readout */}
+              {isTimerLoaded && (
+                <span
+                  className={`lg:hidden font-mono text-[11px] font-bold px-2 py-1 rounded-lg border ${
+                    isAutoTimerEnabled
+                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                      : "bg-slate-100 text-slate-500 border-slate-200"
+                  }`}
+                >
+                  {isAutoTimerEnabled ? formatCountdown(secondsLeft) : "OFF"}
+                </span>
+              )}
+
+              {/* Mobile Hamburger Menu Button */}
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden p-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 transition cursor-pointer"
+                aria-label="Open navigation menu"
+              >
+                <Menu size={20} />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* MOBILE DRAWER BACKDROP */}
+        {mobileMenuOpen && (
+          <div
+            onClick={() => setMobileMenuOpen(false)}
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs z-40 lg:hidden"
+          />
+        )}
+
+        {/* FLOATING POP-UP TOAST NOTIFICATION */}
+        {toast && (
+          <div
+            key={toast.id}
+            role="status"
+            aria-live="polite"
+            className={`fixed ${
+              hasFloatingSaveBar ? "bottom-20 sm:bottom-24" : "bottom-4 sm:bottom-6"
+            } left-4 right-4 sm:left-auto sm:right-6 z-[60] max-w-md sm:w-auto sm:min-w-[320px] rounded-2xl shadow-2xl border px-4 py-3.5 sm:px-5 sm:py-4 flex items-start gap-3 backdrop-blur-md transition-all duration-300 ${
+              toast.type === "error"
+                ? "bg-rose-600/95 border-rose-400 text-white shadow-rose-900/20"
+                : "bg-emerald-600/95 border-emerald-400 text-white shadow-emerald-900/20"
+            }`}
+          >
+            <div className="p-1.5 sm:p-2 rounded-xl bg-white/20 shrink-0 mt-0.5">
+              {toast.type === "error" ? <AlertTriangle size={18} /> : <CheckCircle size={18} />}
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-[11px] sm:text-xs font-extrabold uppercase tracking-wider text-white/85">
+                {toast.type === "error" ? "Action Required / Error" : "Success"}
+              </p>
+              <p className="text-xs sm:text-sm font-bold text-white leading-snug mt-0.5 break-words">
+                {toast.message}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white transition shrink-0"
+              title="Dismiss notification"
+            >
+              <X size={16} />
+            </button>
           </div>
         )}
+
+        {/* RESPONSIVE MOBILE SLIDE-OUT DRAWER (< lg) */}
+        <aside
+          className={`fixed inset-y-0 right-0 z-50 w-[300px] max-w-[85vw] h-[100dvh] bg-white text-slate-900 flex flex-col justify-between p-5 border-l border-slate-200 select-none shadow-2xl overflow-y-auto transition-transform duration-300 ease-out lg:hidden ${
+            mobileMenuOpen ? "translate-x-0" : "translate-x-full"
+          }`}
+        >
+          <div>
+            <div className="flex items-center justify-between gap-3 pb-4 border-b border-slate-200">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <UserAvatar user={user} src={profileAvatar} size="md" />
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1.5">
+                    {user.full_name}
+                    {isAdminUser && (
+                      <span className="text-[10px] px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded font-extrabold uppercase shrink-0">
+                        Admin
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-slate-500 truncate">{user.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 shrink-0"
+                aria-label="Close navigation menu"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <nav className="mt-4 space-y-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.id;
+                const isAmber = item.accent === "amber";
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => selectTab(item.id)}
+                    className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
+                      isActive
+                        ? isAmber
+                          ? "bg-amber-50 text-amber-800 border border-amber-200"
+                          : "bg-indigo-50 text-indigo-700 border border-indigo-200"
+                        : "text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      <Icon size={17} className="shrink-0" />
+                      {item.label}
+                    </span>
+                    {typeof item.badge === "number" && (
+                      <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div className="space-y-3 mt-6 pt-4 border-t border-slate-200">
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                <span className="flex items-center gap-1.5">
+                  <Timer size={14} className="text-emerald-600" />
+                  Auto-Scan Timer
+                </span>
+                <span className="font-mono text-emerald-700">
+                  {isTimerLoaded ? (isAutoTimerEnabled ? formatCountdown(secondsLeft) : "OFF") : ""}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={timerIntervalDraft}
+                  onChange={(e) => setTimerIntervalDraft(Number(e.target.value))}
+                  className="flex-1 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-800"
+                >
+                  {INTERVAL_OPTIONS.map((opt) => (
+                    <option key={opt.seconds} value={opt.seconds}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={savingTimer}
+                  onClick={handleSaveTimerSetting}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-bold text-white transition disabled:opacity-50"
+                >
+                  {savingTimer ? "..." : "Save"}
+                </button>
+              </div>
+              {isAdminUser && (
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={forceRefreshScan}
+                    onChange={(e) => setForceRefreshScan(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded accent-emerald-600"
+                  />
+                  <span>Force Refresh (Bypass 18h Cache)</span>
+                </label>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                handleRunAgent(false);
+              }}
+              disabled={agentRunning}
+              className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 px-4 rounded-xl text-sm font-extrabold transition disabled:opacity-60"
+            >
+              <Play size={16} className={agentRunning ? "animate-spin" : ""} />
+              {agentRunning ? "Scanning..." : "Scan Jobs Now"}
+            </button>
+          </div>
+        </aside>
+
+        {/* MAIN CONTENT CANVAS */}
+        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+          {/* SECTION 1: DASHBOARD OVERVIEW */}
+          {activeTab === "dashboard" && (
+            <div className="space-y-6">
+              {/* Welcome & Live Scan Hero Card */}
+              <div className="bg-[#FDFBF7]/95 backdrop-blur-md rounded-3xl border border-slate-200/90 shadow-sm p-6 sm:p-7 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                <div className="space-y-1.5">
+                  {isTimerLoaded && (
+                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#DCFCE7] border border-emerald-300/80 text-emerald-800 text-xs font-bold">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                      {isAutoTimerEnabled
+                        ? `Auto-Scan Active • Next run in ${formatCountdown(secondsLeft)}`
+                        : "Auto-Scan Off • Manual scan ready"}
+                    </div>
+                  )}
+                  <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900">
+                    Welcome back, {user.full_name}
+                  </h2>
+                  <p className="text-sm text-slate-600 max-w-2xl">
+                    Track your latest AI-matched jobs, keep your CV up to date, and manage Email or WhatsApp alerts from one clean workspace.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleRunAgent(false)}
+                    disabled={agentRunning}
+                    className="inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl text-sm font-extrabold transition shadow-sm cursor-pointer disabled:opacity-60"
+                  >
+                    <Play size={15} className={agentRunning ? "animate-spin" : ""} />
+                    {agentRunning ? "Scanning..." : "Run Job Scan"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectTab("jobs")}
+                    className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 px-4 py-2.5 rounded-xl text-sm font-bold transition cursor-pointer"
+                  >
+                    <Search size={15} className="text-indigo-600" />
+                    Browse Jobs
+                  </button>
+                </div>
+              </div>
+
+              {/* 4 Pastel Overview Stat Cards */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-[#E0F2FE] rounded-2xl border border-sky-200/90 p-5 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition">
+                  <div className="flex items-center justify-between text-sky-900/80 text-xs font-extrabold uppercase tracking-wider">
+                    <span>Matched Jobs</span>
+                    <span className="p-2 rounded-xl bg-white/75 text-sky-700">
+                      <Briefcase size={16} />
+                    </span>
+                  </div>
+                  <p className="text-3xl font-extrabold text-slate-900 mt-2">{jobs.length}</p>
+                  <p className="text-xs font-medium text-sky-900/75 mt-1">Ready in your Job List feed</p>
+                </div>
+
+                <div className="bg-[#DCFCE7] rounded-2xl border border-emerald-200/90 p-5 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition">
+                  <div className="flex items-center justify-between text-emerald-900/80 text-xs font-extrabold uppercase tracking-wider">
+                    <span>Strong Matches</span>
+                    <span className="p-2 rounded-xl bg-white/75 text-emerald-700">
+                      <Award size={16} />
+                    </span>
+                  </div>
+                  <p className="text-3xl font-extrabold text-slate-900 mt-2">
+                    {jobs.filter((j) => (j.match_score || 0) >= 80).length}
+                  </p>
+                  <p className="text-xs font-medium text-emerald-900/75 mt-1">80%+ CV alignment score</p>
+                </div>
+
+                <div className="bg-[#F3E8FF] rounded-2xl border border-purple-200/90 p-5 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition">
+                  <div className="flex items-center justify-between text-purple-900/80 text-xs font-extrabold uppercase tracking-wider">
+                    <span>Uploaded CVs</span>
+                    <span className="p-2 rounded-xl bg-white/75 text-purple-700">
+                      <FileText size={16} />
+                    </span>
+                  </div>
+                  <p className="text-3xl font-extrabold text-slate-900 mt-2">{cvs.length}</p>
+                  <p className="text-xs font-medium text-purple-900/75 mt-1">Active resume profiles</p>
+                </div>
+
+                <div className="bg-[#FFEDD5] rounded-2xl border border-orange-200/90 p-5 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition">
+                  <div className="flex items-center justify-between text-orange-900/80 text-xs font-extrabold uppercase tracking-wider">
+                    <span>WhatsApp Quota</span>
+                    <span className="p-2 rounded-xl bg-white/75 text-orange-700">
+                      <MessageCircle size={16} />
+                    </span>
+                  </div>
+                  <p className="text-3xl font-extrabold text-slate-900 mt-2">
+                    {settings?.whatsapp_daily_used ?? 0} / {settings?.whatsapp_daily_limit ?? 4}
+                  </p>
+                  <p className="text-xs font-medium text-orange-900/75 mt-1">Resets daily at 12:00 AM</p>
+                </div>
+              </div>
+
+              {/* 4 Pastel Feature Navigation Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                {[
+                  {
+                    tab: "cvs",
+                    title: "Upload CV",
+                    desc: "Add or update your PDF/DOCX resume for sharper matching.",
+                    icon: Upload,
+                    cardBg: "bg-[#E0F7FA] border-cyan-200/90 hover:border-cyan-400",
+                    iconBg: "bg-white/80 text-cyan-700 border-cyan-200",
+                  },
+                  {
+                    tab: "jobs",
+                    title: "Job List & Filters",
+                    desc: "Choose IT or Non-IT roles, city, and explore matched listings.",
+                    icon: Search,
+                    cardBg: "bg-[#FEF9C3] border-yellow-200/90 hover:border-yellow-400",
+                    iconBg: "bg-white/80 text-amber-700 border-yellow-200",
+                  },
+                  {
+                    tab: "ai",
+                    title: "AI & Sources",
+                    desc: "Manage Groq/LLM provider, API keys, and API job sources.",
+                    icon: Cpu,
+                    cardBg: "bg-[#F5F3FF] border-violet-200/90 hover:border-violet-400",
+                    iconBg: "bg-white/80 text-violet-700 border-violet-200",
+                  },
+                  {
+                    tab: "email",
+                    title: "Email & WhatsApp",
+                    desc: "Set up instant job digest alerts and auto-scan schedule.",
+                    icon: Mail,
+                    cardBg: "bg-[#FCE7F3] border-pink-200/90 hover:border-pink-400",
+                    iconBg: "bg-white/80 text-pink-700 border-pink-200",
+                  },
+                ].map((card) => {
+                  const Icon = card.icon;
+                  return (
+                    <button
+                      key={card.tab}
+                      type="button"
+                      onClick={() => selectTab(card.tab)}
+                      className={`text-left rounded-2xl border p-5 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition cursor-pointer group ${card.cardBg}`}
+                    >
+                      <div
+                        className={`w-10 h-10 rounded-xl border flex items-center justify-center mb-3 ${card.iconBg}`}
+                      >
+                        <Icon size={18} />
+                      </div>
+                      <h3 className="text-sm font-extrabold text-slate-900 transition">
+                        {card.title}
+                      </h3>
+                      <p className="text-xs font-medium text-slate-700/85 mt-1 leading-relaxed">
+                        {card.desc}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Latest Top Matches Preview — Warm Ivory/Pearl Container */}
+              <div className="bg-[#FDFBF7]/96 backdrop-blur-md rounded-3xl border border-stone-200/90 shadow-sm p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-base sm:text-lg font-extrabold text-slate-900">
+                      Latest Top Job Matches
+                    </h3>
+                    <p className="text-xs text-slate-600">
+                      Highest-scoring opportunities from your recent scans.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => selectTab("jobs")}
+                    className="text-xs font-bold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    View all {jobs.length} jobs <ChevronRight size={14} />
+                  </button>
+                </div>
+
+                {topDashboardJobs.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-stone-300 bg-white/80 p-8 text-center space-y-3">
+                    <p className="text-sm font-bold text-slate-800">No job matches yet</p>
+                    <p className="text-xs text-slate-600 max-w-md mx-auto">
+                      Upload your CV and run a scan to see personalized job recommendations here.
+                    </p>
+                    <div className="flex justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => selectTab("cvs")}
+                        className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Upload CV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRunAgent(false)}
+                        disabled={agentRunning}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        Run First Scan
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                    {topDashboardJobs.map((job) => (
+                      <div
+                        key={job.id}
+                        className="rounded-2xl border border-stone-200/90 bg-white hover:border-sky-300 hover:shadow-md p-4 transition flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <h4 className="text-sm font-extrabold text-slate-900 line-clamp-1">
+                              {job.title}
+                            </h4>
+                            <span className="shrink-0 text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-emerald-500 text-white shadow-xs">
+                              {job.match_score || 0}% Match
+                            </span>
+                          </div>
+                          <p className="text-xs font-semibold text-slate-600">
+                            {job.company || "Company"} • {job.location || "Pakistan"}
+                          </p>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedJobModal(job)}
+                            className="text-xs font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                          >
+                            View Details
+                          </button>
+                          {job.url && (
+                            <a
+                              href={job.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-xs font-bold text-slate-700 hover:text-indigo-700"
+                            >
+                              Open Link <ExternalLink size={12} />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* KPI SUMMARY CARDS — SHOWN ONLY ON MAIN JOB SEARCH VIEW */}
+          {activeTab === "jobs" && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4">
+              <StatCard
+                label="Total Discovered"
+                value={stats.total_jobs || 0}
+                bgClass="bg-[#E0F2FE] border-sky-200/90"
+                icon={<Briefcase size={18} className="text-sky-700" />}
+              />
+              <StatCard
+                label="Strong Matches"
+                value={stats.matched_jobs || 0}
+                bgClass="bg-[#DCFCE7] border-emerald-200/90"
+                icon={<TrendingUp size={18} className="text-emerald-700" />}
+              />
+              <StatCard
+                label="Fresher / Intern"
+                value={stats.fresher_friendly || 0}
+                bgClass="bg-[#F3E8FF] border-purple-200/90"
+                icon={<GraduationCap size={18} className="text-purple-700" />}
+              />
+              <StatCard
+                label="Saved Jobs"
+                value={stats.saved_jobs || 0}
+                bgClass="bg-[#FEF9C3] border-yellow-200/90"
+                icon={<Bookmark size={18} className="text-amber-700" />}
+              />
+              <StatCard
+                label="Applied"
+                value={stats.applied_jobs || 0}
+                bgClass="bg-[#FCE7F3] border-pink-200/90"
+                icon={<Award size={18} className="text-pink-700" />}
+              />
+              <StatCard
+                label="Active CVs"
+                value={stats.uploaded_cvs || 0}
+                bgClass="bg-[#E0F7FA] border-cyan-200/90"
+                icon={<FolderCheck size={18} className="text-cyan-700" />}
+              />
+            </div>
+          )}
 
         {/* TAB 1: DISCOVERED JOBS */}
         {activeTab === "jobs" && (
           <div className="space-y-5 sm:space-y-6">
-            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/90 shadow-sm flex flex-col xl:flex-row gap-3 sm:gap-3.5 xl:items-center justify-between">
+            <div className="bg-[#FDFBF7]/96 p-4 sm:p-5 rounded-2xl border border-stone-200/90 shadow-sm flex flex-col xl:flex-row gap-3 sm:gap-3.5 xl:items-center justify-between">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 flex-1">
                 <select
                   value={minScore}
@@ -3902,9 +4326,9 @@ export default function App() {
                   return (
                     <section
                       key={section.key}
-                      className="bg-[#111827] rounded-3xl border border-slate-800 shadow-lg overflow-hidden"
+                      className="bg-[#FDFBF7]/96 rounded-3xl border border-stone-200/90 shadow-sm overflow-hidden"
                     >
-                      <div className={`h-1 w-full bg-gradient-to-r ${section.accentBar}`} />
+                      <div className={`h-1.5 w-full bg-gradient-to-r ${section.accentBar}`} />
                       <div className="p-4 sm:p-6 space-y-4">
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                           <div className="space-y-1 min-w-0">
@@ -3915,14 +4339,32 @@ export default function App() {
                                 <Layers size={14} />
                                 {section.badgeText}
                               </span>
-                              <span className="text-xs font-bold text-slate-300 bg-slate-800/90 border border-slate-700 px-2.5 py-1 rounded-full">
+                              <span className="text-xs font-bold text-slate-700 bg-white border border-slate-200 px-2.5 py-1 rounded-full">
                                 {section.totalCount} {section.totalCount === 1 ? "Job" : "Jobs"}
                               </span>
+                              {!section.isEnabled && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                                  {section.key === "global_remote"
+                                    ? "Currently Unavailable"
+                                    : "Currently Disabled"}
+                                </span>
+                              )}
                             </div>
-                            <p className="text-xs text-slate-400 font-medium">{section.subtitle}</p>
+                            <p className="text-xs text-slate-600 font-medium">{section.subtitle}</p>
+                            {!section.isEnabled && section.key !== "global_remote" && (
+                              <p className="text-xs font-semibold text-amber-800">
+                                <button
+                                  type="button"
+                                  onClick={() => selectTab("ai")}
+                                  className="underline hover:text-indigo-700 cursor-pointer transition"
+                                >
+                                  Enable from AI &amp; Source Section
+                                </button>
+                              </p>
+                            )}
                           </div>
 
-                          <div className="grid grid-cols-3 sm:flex items-center gap-1 bg-slate-900/90 border border-slate-800 p-1 rounded-xl shrink-0">
+                          <div className="grid grid-cols-3 sm:flex items-center gap-1 bg-white border border-slate-200 p-1 rounded-xl shrink-0">
                             <button
                               type="button"
                               onClick={() =>
@@ -3930,12 +4372,12 @@ export default function App() {
                               }
                               className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold transition cursor-pointer flex items-center justify-center gap-1.5 ${
                                 activeSub === "all"
-                                  ? "bg-slate-800 text-indigo-300 border border-slate-700"
-                                  : "text-slate-400 hover:text-slate-200"
+                                  ? "bg-[#E0F2FE] text-sky-900 border border-sky-200"
+                                  : "text-slate-600 hover:text-slate-900"
                               }`}
                             >
                               <span>All</span>
-                              <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 text-[10px]">
+                              <span className="px-1.5 py-0.5 rounded-full bg-white/80 text-sky-800 text-[10px]">
                                 {section.totalCount}
                               </span>
                             </button>
@@ -3975,8 +4417,8 @@ export default function App() {
                         </div>
 
                         {visibleJobs.length === 0 ? (
-                          <div className="p-6 rounded-2xl bg-[#0d1422] border border-dashed border-slate-800 text-center">
-                            <p className="text-sm font-bold text-slate-200">
+                          <div className="p-6 rounded-2xl bg-gradient-to-br from-[#EBF7FF] to-[#ECFDF5] border border-dashed border-[#BAE6FD] text-center">
+                            <p className="text-sm font-bold text-slate-800">
                               No{" "}
                               {activeSub === "best"
                                 ? "best-matching"
@@ -3985,10 +4427,10 @@ export default function App() {
                                 : ""}{" "}
                               jobs in {section.badgeText} yet.
                             </p>
-                            <p className="text-xs text-slate-400 mt-1">
+                            <p className="text-xs text-slate-600 mt-1">
                               {section.totalCount > 0
                                 ? `Switch to All (${section.totalCount}) or another tab above to view the listings in this source.`
-                                : "Enable this source in Sources & Alerts and click Scan."}
+                                : "Enable this source in AI & Sources and click Scan."}
                             </p>
                           </div>
                         ) : (
@@ -3996,16 +4438,16 @@ export default function App() {
                             key={`${section.key}-${activeSub}`}
                             jobs={visibleJobs}
                             renderJob={(job) => (
-                              <div className="bg-[#0d1422] p-4 sm:p-5 rounded-2xl border border-slate-800 hover:border-indigo-500/50 hover:bg-[#10182b] transition-all flex flex-col lg:flex-row justify-between gap-4 sm:gap-5">
+                              <div className="bg-gradient-to-br from-[#EBF7FF] via-[#F2FBF9] to-[#ECFDF5] p-4 sm:p-5 rounded-2xl border border-[#BAE6FD] hover:border-[#6EE7B7] shadow-xs hover:shadow-md transition-all flex flex-col lg:flex-row justify-between gap-4 sm:gap-5">
                                 <div className="space-y-2.5 min-w-0">
                                   <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                                     <span
                                       className={`text-[11px] sm:text-xs font-extrabold px-2.5 sm:px-3 py-1 rounded-full border ${
                                         job.match_score >= 60
-                                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                          ? "bg-emerald-500 text-white border-emerald-600 shadow-xs"
                                           : job.match_score >= 45
-                                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
-                                          : "bg-slate-800 text-slate-300 border-slate-700"
+                                          ? "bg-amber-100 text-amber-900 border-amber-300"
+                                          : "bg-white/90 text-slate-700 border-slate-300"
                                       }`}
                                     >
                                       {job.match_score}% Match ({job.best_cv_name || "General"})
@@ -4014,8 +4456,8 @@ export default function App() {
                                     <span
                                       className={`text-[11px] sm:text-xs font-bold px-2.5 sm:px-3 py-1 rounded-full border ${
                                         job.job_type === "Internship" || job.job_type === "Trainee"
-                                          ? "bg-purple-500/15 text-purple-300 border-purple-500/30"
-                                          : "bg-sky-500/15 text-sky-300 border-sky-500/30"
+                                          ? "bg-purple-100 text-purple-800 border-purple-200"
+                                          : "bg-sky-100 text-sky-900 border-sky-200"
                                       }`}
                                     >
                                       {job.job_type}
@@ -4025,22 +4467,22 @@ export default function App() {
                                       <span
                                         className={`text-[11px] sm:text-xs font-bold px-2.5 sm:px-3 py-1 rounded-full border ${
                                           job.stipend_status === "Paid"
-                                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                            ? "bg-emerald-100 text-emerald-800 border-emerald-300"
                                             : job.stipend_status === "Unpaid"
-                                            ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
-                                            : "bg-slate-800 text-slate-300 border-slate-700"
+                                            ? "bg-rose-100 text-rose-800 border-rose-300"
+                                            : "bg-white/90 text-slate-700 border-slate-300"
                                         }`}
                                       >
                                         {job.stipend_status}
                                       </span>
                                     )}
 
-                                    <span className="text-[11px] sm:text-xs font-semibold bg-slate-800/90 border border-slate-700 text-slate-200 px-2.5 sm:px-3 py-1 rounded-full">
+                                    <span className="text-[11px] sm:text-xs font-semibold bg-white/90 border border-sky-200 text-slate-700 px-2.5 sm:px-3 py-1 rounded-full">
                                       {job.work_mode}
                                     </span>
 
                                     {job.is_fresher_friendly && (
-                                      <span className="text-[11px] sm:text-xs font-bold bg-amber-500/15 border border-amber-500/30 text-amber-300 px-2.5 sm:px-3 py-1 rounded-full flex items-center gap-1">
+                                      <span className="text-[11px] sm:text-xs font-bold bg-amber-100 border border-amber-300 text-amber-900 px-2.5 sm:px-3 py-1 rounded-full flex items-center gap-1">
                                         <GraduationCap size={14} /> Fresher Friendly
                                       </span>
                                     )}
@@ -4052,8 +4494,8 @@ export default function App() {
                                       return (
                                         <>
                                           {postedLabel && (
-                                            <span className="text-[11px] sm:text-xs font-semibold bg-slate-800/90 border border-slate-700 text-slate-300 px-2.5 sm:px-3 py-1 rounded-full inline-flex items-center gap-1">
-                                              <Timer size={12} className="text-slate-400" />
+                                            <span className="text-[11px] sm:text-xs font-semibold bg-white/90 border border-slate-200 text-slate-700 px-2.5 sm:px-3 py-1 rounded-full inline-flex items-center gap-1">
+                                              <Timer size={12} className="text-slate-500" />
                                               {postedLabel}
                                             </span>
                                           )}
@@ -4061,18 +4503,18 @@ export default function App() {
                                             <span
                                               className={`text-[11px] sm:text-xs font-bold px-2.5 sm:px-3 py-1 rounded-full border inline-flex items-center gap-1 ${
                                                 deadlineInfo.expired
-                                                  ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                                                  ? "bg-rose-100 text-rose-800 border-rose-300"
                                                   : deadlineInfo.urgent
-                                                  ? "bg-amber-500/15 text-amber-300 border-amber-500/35"
-                                                  : "bg-indigo-500/15 text-indigo-300 border-indigo-500/30"
+                                                  ? "bg-amber-100 text-amber-900 border-amber-300"
+                                                  : "bg-indigo-100 text-indigo-800 border-indigo-200"
                                               }`}
                                             >
                                               {deadlineInfo.label}
                                             </span>
                                           )}
                                           {applicantsLabel && (
-                                            <span className="text-[11px] sm:text-xs font-semibold bg-teal-500/15 border border-teal-500/30 text-teal-300 px-2.5 sm:px-3 py-1 rounded-full inline-flex items-center gap-1">
-                                              <Users size={12} className="text-teal-300" />
+                                            <span className="text-[11px] sm:text-xs font-semibold bg-teal-100 border border-teal-200 text-teal-900 px-2.5 sm:px-3 py-1 rounded-full inline-flex items-center gap-1">
+                                              <Users size={12} className="text-teal-700" />
                                               {applicantsLabel}
                                             </span>
                                           )}
@@ -4081,25 +4523,25 @@ export default function App() {
                                     })()}
                                   </div>
 
-                                  <h3 className="text-base sm:text-xl font-extrabold text-slate-50 break-words">
+                                  <h3 className="text-base sm:text-xl font-extrabold text-slate-900 break-words">
                                     {job.title}
                                   </h3>
-                                  <p className="text-sm sm:text-base text-slate-300 font-semibold break-words">
+                                  <p className="text-sm sm:text-base text-slate-700 font-semibold break-words">
                                     {job.company} •{" "}
-                                    <span className="text-slate-400 font-medium">
+                                    <span className="text-slate-600 font-medium">
                                       {job.location || "Remote"}
                                     </span>
                                   </p>
 
                                   {job.match_reason && (
-                                    <p className="text-xs sm:text-sm text-indigo-300 font-semibold">
+                                    <p className="text-xs sm:text-sm text-indigo-700 font-semibold">
                                       {job.match_reason}
                                     </p>
                                   )}
 
                                   {job.missing_skills && job.missing_skills.trim() && (
-                                    <div className="inline-flex flex-wrap items-center gap-1.5 text-xs font-bold text-amber-200 bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 rounded-xl max-w-full">
-                                      <span className="uppercase tracking-wider text-amber-300">
+                                    <div className="inline-flex flex-wrap items-center gap-1.5 text-xs font-bold text-amber-900 bg-amber-100/90 border border-amber-300 px-3 py-1.5 rounded-xl max-w-full">
+                                      <span className="uppercase tracking-wider text-amber-800">
                                         Skills Gap:
                                       </span>
                                       <span className="break-words">{job.missing_skills}</span>
@@ -4107,12 +4549,12 @@ export default function App() {
                                   )}
                                 </div>
 
-                                <div className="flex flex-col justify-between items-stretch lg:items-end gap-3 shrink-0 pt-3 lg:pt-0 border-t lg:border-t-0 border-slate-800">
+                                <div className="flex flex-col justify-between items-stretch lg:items-end gap-3 shrink-0 pt-3 lg:pt-0 border-t lg:border-t-0 border-sky-200/80">
                                   <div className="grid grid-cols-1 sm:grid-cols-3 lg:flex lg:flex-wrap lg:justify-end gap-2">
                                     <button
                                       type="button"
                                       onClick={() => openJobModalWithReset(job, true)}
-                                      className="flex items-center justify-center gap-1.5 bg-purple-500/15 hover:bg-purple-500/25 text-purple-200 border border-purple-400/35 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer"
+                                      className="flex items-center justify-center gap-1.5 bg-purple-100 hover:bg-purple-200/80 text-purple-900 border border-purple-300 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer"
                                     >
                                       <Sparkles size={15} /> AI Cover Letter
                                     </button>
@@ -4120,7 +4562,7 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => openJobModalWithReset(job, false)}
-                                      className="flex items-center justify-center gap-1.5 bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-slate-700 hover:border-indigo-400/50 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer"
+                                      className="flex items-center justify-center gap-1.5 bg-white/95 hover:bg-sky-50 text-slate-800 border border-sky-200 hover:border-sky-400 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer"
                                     >
                                       <FileText size={15} /> Open Description
                                     </button>
@@ -4129,7 +4571,7 @@ export default function App() {
                                       href={job.apply_url}
                                       target="_blank"
                                       rel="noreferrer"
-                                      className="flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition shadow-sm"
+                                      className="flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition shadow-sm"
                                     >
                                       Apply Direct <ExternalLink size={15} />
                                     </a>
@@ -4141,8 +4583,8 @@ export default function App() {
                                       onClick={() => handleStatusChange(job.id, "saved")}
                                       className={`flex-1 sm:flex-initial justify-center px-3.5 py-2 rounded-xl border text-xs md:text-sm font-bold flex items-center gap-1.5 transition cursor-pointer ${
                                         job.status === "saved"
-                                          ? "bg-amber-500/20 border-amber-400/50 text-amber-200"
-                                          : "bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white"
+                                          ? "bg-amber-100 border-amber-400 text-amber-900"
+                                          : "bg-white/90 border-slate-300 text-slate-700 hover:bg-amber-50 hover:border-amber-300 hover:text-amber-900"
                                       }`}
                                     >
                                       <Bookmark size={15} /> Save
@@ -4152,8 +4594,8 @@ export default function App() {
                                       onClick={() => handleStatusChange(job.id, "applied")}
                                       className={`flex-1 sm:flex-initial justify-center px-3.5 py-2 rounded-xl border text-xs md:text-sm font-bold flex items-center gap-1.5 transition cursor-pointer ${
                                         job.status === "applied"
-                                          ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200"
-                                          : "bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white"
+                                          ? "bg-emerald-100 border-emerald-400 text-emerald-900"
+                                          : "bg-white/90 border-slate-300 text-slate-700 hover:bg-emerald-50 hover:border-emerald-300 hover:text-emerald-900"
                                       }`}
                                     >
                                       <CheckCircle size={15} /> Applied
@@ -4178,7 +4620,7 @@ export default function App() {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 sm:gap-6">
             <form
               onSubmit={handleUploadCV}
-              className="bg-white p-5 sm:p-7 rounded-3xl border border-slate-200 shadow-sm space-y-4 sm:space-y-5 h-fit"
+              className="bg-[#E0F7FA]/95 p-5 sm:p-7 rounded-3xl border border-cyan-200/90 shadow-sm space-y-4 sm:space-y-5 h-fit"
             >
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4369,9 +4811,11 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 3: SOURCES, AI LLM ENGINE, FILTERS & NOTIFICATIONS */}
-        {activeTab === "settings" && settings && (
+        {/* SECTIONS 4-6 SETTINGS FORM: AI SETTINGS & SOURCES, EMAIL ALERTS, WHATSAPP ALERTS */}
+        {["ai", "email", "whatsapp", "settings"].includes(activeTab) && settings && (
           <form onSubmit={handleSaveSettings} className="max-w-4xl space-y-5 sm:space-y-6 pb-28 sm:pb-24">
+            {(activeTab === "ai" || activeTab === "settings") && (
+              <>
             <div className="bg-gradient-to-br from-indigo-950 via-slate-900 to-violet-950 text-white p-5 sm:p-7 rounded-3xl border border-indigo-500/30 shadow-xl space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-start sm:items-center gap-3 min-w-0">
@@ -5169,7 +5613,7 @@ export default function App() {
                         Source 6: Global Remote API (Remotive &amp; Arbeitnow)
                       </span>
                       <span className="text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wide px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
-                        Coming Soon
+                        Currently Unavailable
                       </span>
                     </div>
                     <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
@@ -5226,8 +5670,8 @@ export default function App() {
                         Block A: IT &amp; Computer Science
                       </span>
                     </label>
-                    <span className="inline-flex items-center gap-1.5 text-[10px] sm:text-[11px] font-extrabold uppercase px-2.5 py-1 rounded-full bg-gradient-to-r from-indigo-950 via-slate-900 to-violet-950 text-emerald-300 border border-indigo-500/40 shadow-xs">
-                      <Bot size={13} className="text-indigo-300 shrink-0" />
+                    <span className="inline-flex items-center gap-1.5 text-[10px] sm:text-[11px] font-extrabold uppercase px-2.5 py-1 rounded-full bg-[#F5F3FF] text-indigo-800 border border-indigo-200 shadow-xs">
+                      <Bot size={13} className="text-indigo-600 shrink-0" />
                       AI LLM • Search + CV + Fallback
                     </span>
                   </div>
@@ -5247,10 +5691,10 @@ export default function App() {
                         aria-disabled={isDisabled}
                         className={`p-3.5 rounded-xl border flex items-start gap-3 transition ${
                           isDisabled
-                            ? "bg-[#0c1220] border-white/10 opacity-65 cursor-not-allowed select-none"
+                            ? "bg-slate-100/90 border-slate-200 opacity-75 cursor-not-allowed select-none"
                             : checked
-                            ? "bg-[#162033] border-indigo-400/70 shadow-xs cursor-pointer"
-                            : "bg-[#0f172a] border-white/10 hover:border-indigo-400/40 cursor-pointer"
+                            ? "bg-[#E0F2FE] border-sky-400 shadow-xs cursor-pointer"
+                            : "bg-white border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 cursor-pointer"
                         }`}
                       >
                         <input
@@ -5378,8 +5822,8 @@ export default function App() {
                         Block B: Non-IT Top Merit Fields (35 Fields + Other)
                       </span>
                     </label>
-                    <span className="inline-flex items-center gap-1.5 text-[10px] sm:text-[11px] font-extrabold uppercase px-2.5 py-1 rounded-full bg-gradient-to-r from-indigo-950 via-slate-900 to-violet-950 text-emerald-300 border border-indigo-500/40 shadow-xs">
-                      <Bot size={13} className="text-indigo-300 shrink-0" />
+                    <span className="inline-flex items-center gap-1.5 text-[10px] sm:text-[11px] font-extrabold uppercase px-2.5 py-1 rounded-full bg-[#DCFCE7] text-emerald-800 border border-emerald-200 shadow-xs">
+                      <Bot size={13} className="text-emerald-600 shrink-0" />
                       AI LLM • Search + CV + Fallback
                     </span>
                   </div>
@@ -5531,7 +5975,7 @@ export default function App() {
               {/* BLOCK C: WORLDWIDE APPLY — ANY FIELD & COUNTRY (LOCKED / COMING SOON) */}
               <div
                 aria-disabled="true"
-                className="p-4 sm:p-5 rounded-2xl border-2 border-dashed border-white/15 bg-[#0f172a] opacity-75 pointer-events-none select-none space-y-4"
+                className="p-4 sm:p-5 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-100/85 opacity-80 pointer-events-none select-none space-y-4"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2.5">
                   <div className="min-w-0">
@@ -5542,18 +5986,18 @@ export default function App() {
                         checked={false}
                         readOnly
                         tabIndex={-1}
-                        className="w-5 h-5 accent-slate-500 cursor-not-allowed shrink-0"
+                        className="w-5 h-5 accent-slate-400 cursor-not-allowed shrink-0"
                       />
-                      <span className="inline-flex items-center gap-2 text-base sm:text-lg font-extrabold text-slate-200">
-                        <Compass size={19} className="text-slate-400 shrink-0" />
+                      <span className="inline-flex items-center gap-2 text-base sm:text-lg font-extrabold text-slate-700">
+                        <Compass size={19} className="text-slate-500 shrink-0" />
                         Block C: Worldwide Apply — Any Field &amp; Country
                       </span>
                     </div>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-1 sm:ml-8">
+                    <p className="text-xs sm:text-sm text-slate-500 mt-1 sm:ml-8">
                       Work in progress — apply to jobs in any country, city, and field.
                     </p>
                   </div>
-                  <span className="text-xs font-extrabold uppercase tracking-wide px-3 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/30 shrink-0">
+                  <span className="text-xs font-extrabold uppercase tracking-wide px-3 py-1 rounded-full bg-amber-100 text-amber-800 border border-amber-200 shrink-0">
                     Coming Soon
                   </span>
                 </div>
@@ -5649,12 +6093,18 @@ export default function App() {
                 </div>
               </div>
             </div>
+              </>
+            )}
 
-            <div className="bg-white p-5 sm:p-7 rounded-3xl border border-slate-200 shadow-sm space-y-5">
+            {activeTab === "email" && (
+              <>
+            <div className="bg-[#FCE7F3]/85 p-5 sm:p-7 rounded-3xl border border-pink-200/90 shadow-sm space-y-5">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 flex items-center gap-2.5">
                   <Mail size={20} className="text-indigo-600 shrink-0" />
-                  3. Multi-Email Job Digest Alerts (Gmail SMTP)
+                  {isAdminUser
+                    ? "3. Multi-Email Job Digest Alerts (Gmail SMTP)"
+                    : "Multi-Email Job Digest Alerts"}
                 </h2>
                 <input
                   type="checkbox"
@@ -5664,47 +6114,42 @@ export default function App() {
                 />
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-sm font-bold text-slate-800 mb-1.5">
-                    Sender Gmail Address
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="yourname@gmail.com"
-                    value={settings.smtp_email}
-                    onChange={(e) => setSettings({ ...settings, smtp_email: e.target.value })}
-                    className="w-full border border-slate-300 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-900 bg-white"
-                  />
+              {isAdminUser && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-bold text-slate-800 mb-1.5">
+                      Sender Gmail Address
+                    </label>
+                    <input
+                      type="email"
+                      placeholder="yourname@gmail.com"
+                      value={settings.smtp_email}
+                      onChange={(e) => setSettings({ ...settings, smtp_email: e.target.value })}
+                      className="w-full border border-slate-300 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-900 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-bold text-slate-800 mb-1.5">
+                      Google 16-Digit App Password
+                    </label>
+                    <input
+                      type="password"
+                      placeholder="xxxx xxxx xxxx xxxx"
+                      value={settings.smtp_app_password}
+                      onChange={(e) =>
+                        setSettings({ ...settings, smtp_app_password: e.target.value })
+                      }
+                      className="w-full border border-slate-300 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-900 bg-white"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-sm font-bold text-slate-800 mb-1.5">
-                    Google 16-Digit App Password
-                  </label>
-                  <input
-                    type="password"
-                    placeholder="xxxx xxxx xxxx xxxx"
-                    value={settings.smtp_app_password}
-                    onChange={(e) =>
-                      setSettings({ ...settings, smtp_app_password: e.target.value })
-                    }
-                    className="w-full border border-slate-300 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-900 bg-white"
-                  />
-                </div>
-              </div>
+              )}
 
-              <div>
-                <label className="block text-sm font-bold text-slate-800 mb-1.5">
-                  Recipient Email(s) (Comma separated)
-                </label>
-                <input
-                  type="text"
-                  placeholder="primary@gmail.com, secondary@outlook.com"
-                  value={settings.recipient_emails}
-                  onChange={(e) => setSettings({ ...settings, recipient_emails: e.target.value })}
-                  className="w-full border border-slate-300 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-900 bg-white"
-                />
-              </div>
+              <RecipientEmailsInput
+                value={settings.recipient_emails || ""}
+                onChange={(val) => setSettings({ ...settings, recipient_emails: val })}
+                maxEmails={5}
+              />
 
               <button
                 type="button"
@@ -5717,13 +6162,18 @@ export default function App() {
                       res.sent ? "success" : "error",
                       res.sent
                         ? "Test email sent successfully! Check your inbox."
-                        : `Email failed: ${res.error || "Please check your 16-digit App Password."}`
+                        : `Email failed: ${
+                            res.error ||
+                            (isAdminUser
+                              ? "Please check your email configuration."
+                              : "Please check your recipient email address.")
+                          }`
                     );
                   } catch (err) {
                     showToast("error", err?.response?.data?.detail || "Failed to send test email.");
                   }
                 }}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-5 py-3 rounded-xl text-sm md:text-base font-bold transition"
+                className="w-full sm:w-auto flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-5 py-3 rounded-xl text-sm md:text-base font-bold transition cursor-pointer"
               >
                 <Send size={16} /> Save &amp; Send Test Email
               </button>
@@ -5819,34 +6269,33 @@ export default function App() {
                 </div>
               </div>
             </div>
-
-            <div className="bg-[#111827] p-5 sm:p-7 rounded-3xl border border-slate-800 shadow-sm space-y-5">
+            <div className="bg-[#DCFCE7]/90 p-5 sm:p-7 rounded-3xl border border-emerald-200/90 shadow-sm space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-lg sm:text-xl font-extrabold text-slate-100">
-                  5. WhatsApp Alerts
+                <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
+                  WhatsApp Alerts
                 </h2>
                 <div className="flex items-center gap-2">
                   <span
                     className={`text-xs font-extrabold px-2.5 py-1 rounded-full border ${
                       (settings.whatsapp_daily_used ?? 0) >= (settings.whatsapp_daily_limit ?? 4)
-                        ? "bg-rose-500/15 text-rose-300 border-rose-400/35"
-                        : "bg-indigo-500/15 text-indigo-300 border-indigo-400/35"
+                        ? "bg-rose-100 text-rose-800 border-rose-300"
+                        : "bg-[#FFEDD5] text-orange-900 border-orange-300/80"
                     }`}
                   >
                     Daily Limit: {settings.whatsapp_daily_used ?? 0} / {settings.whatsapp_daily_limit ?? 4}
                   </span>
-                  <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/35">
+                  <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-white/85 text-emerald-800 border border-emerald-200">
                     Job Digests
                   </span>
                 </div>
               </div>
-              <p className="text-xs text-slate-400 -mt-2">
+              <p className="text-xs font-medium text-emerald-950/75 -mt-2">
                 Up to 4 WhatsApp alerts per day (resets at 12:00 AM). Scans and Email are unlimited.
               </p>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
                 <div>
-                  <label className="block text-sm font-bold text-slate-200 mb-1.5">
+                  <label className="block text-sm font-bold text-slate-800 mb-1.5">
                     WhatsApp Number
                   </label>
                   <input
@@ -5856,7 +6305,7 @@ export default function App() {
                     onChange={(e) =>
                       setSettings({ ...settings, whatsapp_number: e.target.value })
                     }
-                    className="w-full border border-slate-700 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-100 bg-slate-900 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+                    className="w-full border border-emerald-300/90 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-900 bg-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   />
                 </div>
 
@@ -5886,19 +6335,21 @@ export default function App() {
                         }`}
                       />
                     </span>
-                    <span className="text-sm sm:text-base font-bold text-slate-200 group-hover:text-white transition">
+                    <span className="text-sm sm:text-base font-bold text-slate-900 group-hover:text-emerald-950 transition">
                       Enable WhatsApp Job Digests
                     </span>
                   </button>
                 </div>
               </div>
 
-              <p className="text-xs sm:text-sm text-slate-400">
+              <p className="text-xs sm:text-sm text-emerald-950/75">
                 Receive one combined job digest per scan. Respects your selected auto-scan timer; manual scans are not locked.
               </p>
             </div>
+              </>
+            )}
 
-            {/* FLOATING SAVE ALL SETTINGS BUTTON (SOURCES & ALERTS TAB ONLY) */}
+            {/* FLOATING SAVE ALL SETTINGS BUTTON */}
             <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-50">
               <button
                 type="submit"
@@ -5920,7 +6371,7 @@ export default function App() {
 
         {/* TAB 4: AGENT LOGS */}
         {activeTab === "logs" && (
-          <div className="bg-white p-5 sm:p-7 rounded-3xl border border-slate-200 shadow-sm max-w-5xl">
+          <div className="bg-[#FDFBF7]/96 p-5 sm:p-7 rounded-3xl border border-stone-200/90 shadow-sm max-w-5xl">
             <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-5">
               <div>
                 <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900">
@@ -6121,7 +6572,7 @@ export default function App() {
               </p>
             </div>
 
-            <div className="bg-white p-5 sm:p-6 rounded-3xl border border-slate-200 shadow-sm space-y-5">
+            <div className="bg-[#F3E8FF]/92 p-5 sm:p-6 rounded-3xl border border-purple-200/90 shadow-sm space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-4 min-w-0">
                   <UserAvatar user={user} src={profileAvatar} size="lg" />
@@ -6242,7 +6693,7 @@ export default function App() {
                   Change Account Password
                 </h3>
                 <span className="text-xs text-slate-400 font-medium">
-                  Hold eye icon to preview password
+                  Click eye icon to show/hide password
                 </span>
               </div>
 
@@ -6762,7 +7213,8 @@ export default function App() {
             })()}
           </div>
         )}
-      </main>
+        </main>
+      </div>
 
       {/* JOB DESCRIPTION MODAL */}
       {selectedJobModal && (
@@ -7133,19 +7585,19 @@ export default function App() {
   );
 }
 
-function StatCard({ label, value, highlight, icon }) {
+function StatCard({ label, value, highlight, icon, bgClass }) {
   return (
     <div
-      className={`p-4 sm:p-5 rounded-2xl border shadow-sm transition-all min-w-0 ${
+      className={`p-4 sm:p-5 rounded-2xl border shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all min-w-0 ${
         highlight
           ? "bg-gradient-to-br from-indigo-600 to-violet-600 text-white border-indigo-600 shadow-indigo-600/20"
-          : "bg-white border-slate-200/90 hover:border-indigo-200"
+          : bgClass || "bg-white border-slate-200/90 hover:border-indigo-200"
       }`}
     >
       <div className="flex items-center justify-between gap-2">
         <p
-          className={`text-[11px] sm:text-xs md:text-sm font-bold truncate ${
-            highlight ? "text-indigo-100" : "text-slate-500"
+          className={`text-[11px] sm:text-xs md:text-sm font-extrabold truncate ${
+            highlight ? "text-indigo-100" : "text-slate-700"
           }`}
         >
           {label}
@@ -7153,14 +7605,16 @@ function StatCard({ label, value, highlight, icon }) {
         {icon && (
           <div
             className={`p-1.5 sm:p-2 rounded-xl shrink-0 ${
-              highlight ? "bg-white/15" : "bg-slate-100"
+              highlight ? "bg-white/15" : "bg-white/80"
             }`}
           >
             {icon}
           </div>
         )}
       </div>
-      <p className="text-2xl sm:text-3xl font-extrabold mt-1.5 sm:mt-2 tracking-tight">{value}</p>
+      <p className="text-2xl sm:text-3xl font-extrabold mt-1.5 sm:mt-2 tracking-tight text-slate-900">
+        {value}
+      </p>
     </div>
   );
 }

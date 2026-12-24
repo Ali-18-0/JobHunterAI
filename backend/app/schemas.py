@@ -40,6 +40,7 @@ class UserOut(BaseModel):
     role: str
     is_active: bool
     two_fa_enabled: bool = False
+    onboarding_completed: bool = False
 
     class Config:
         from_attributes = True
@@ -99,7 +100,7 @@ class AdminUserOut(BaseModel):
     live_status: str = "Inactive"
     active_tab: Optional[str] = None
     auto_scan_enabled: bool = False
-    scan_interval_seconds: int = 7200
+    scan_interval_seconds: int = 0
     last_run_at: Optional[str] = None
     failed_login_attempts: int = 0
     lockout_cycles: int = 0
@@ -180,11 +181,11 @@ class SettingsOut(BaseModel):
     enable_ai_web_search: bool = False
     ai_web_search_api_key: str = ""
     enable_llm_web_search: bool = False
-    enable_jobspy_public: bool = False
+    enable_jobspy_public: bool = True
     web_search_api_key: str = ""
     jsearch_api_key: str
     jsearch_queries: str
-    enable_linkedin_public: bool
+    enable_linkedin_public: bool = True
     active_filter_block: str = "it"
     it_selected_options: List[str] = ["it_all_jobs"]
     it_city: str = "Overall Pakistan"
@@ -201,12 +202,15 @@ class SettingsOut(BaseModel):
     karachi_freshers_interns_only: bool = False
     karachi_it_jobs_only: bool = False
     min_match_score: float
-    auto_search_enabled: bool
-    auto_scan_preset: str = "5h"
-    search_interval_hours: int
-    scan_interval_seconds: int = 18000
+    auto_search_enabled: bool = False
+    auto_scan_enabled: bool = False
+    auto_scan_preset: str = "off"
+    search_interval_hours: int = 0
+    auto_scan_interval_hours: int = 0
+    scan_interval_seconds: int = 0
     last_run_at: Optional[str] = None
     next_run_at: Optional[str] = None
+    next_scan_at: Optional[str] = None
 
     class Config:
         from_attributes = True

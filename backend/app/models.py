@@ -29,6 +29,8 @@ class User(Base):
     feedback_30h_rating = Column(String(40), nullable=True)
     feedback_30h_comment = Column(Text, nullable=True)
     feedback_30h_submitted_at = Column(DateTime(timezone=True), nullable=True)
+    onboarding_completed = Column(Boolean, default=False, nullable=False)
+    onboarding_completed_at = Column(DateTime(timezone=True), nullable=True)
     last_active_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -61,7 +63,7 @@ class AppSettings(Base):
     enable_ai_web_search = Column(Boolean, default=False)
     ai_web_search_api_key = Column(String(255), default="")
     enable_llm_web_search = Column(Boolean, default=False)
-    enable_jobspy_public = Column(Boolean, default=False)
+    enable_jobspy_public = Column(Boolean, default=True)
     web_search_api_key = Column(String(255), default="")
     jsearch_api_key = Column(String(255), default="")
     jsearch_queries = Column(Text, default="Software Quality Assurance Karachi, Software Engineer Intern Karachi, IT Trainee Karachi")
@@ -88,9 +90,9 @@ class AppSettings(Base):
     karachi_it_jobs_only = Column(Boolean, default=False)
 
     min_match_score = Column(Float, default=45.0)
-    auto_search_enabled = Column(Boolean, default=True)
-    search_interval_hours = Column(Integer, default=2)
-    scan_interval_seconds = Column(Integer, default=7200)
+    auto_search_enabled = Column(Boolean, default=False)
+    search_interval_hours = Column(Integer, default=0)
+    scan_interval_seconds = Column(Integer, default=0)
     last_run_at = Column(String(100), nullable=True)
     next_run_at = Column(String(100), nullable=True)
 
