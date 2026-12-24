@@ -437,6 +437,25 @@ try:
                 {"mid": "2026_12_reset_onboarding_all_v5"},
             )
             print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users including admins (v5).")
+
+        # One-time idempotent migration (v6): reset onboarding flag once for ALL users (including admins)
+        onb_v6_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_all_v6"},
+        ).fetchone()
+        if not onb_v6_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_all_v6"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users including admins (v6).")
 except Exception as _mig_err:
     print(f"[MIGRATION WARNING] auto-scan reset skipped: {_mig_err}")
 
