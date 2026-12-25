@@ -5,6 +5,7 @@ const path = require("path");
 const express = require("express");
 const pino = require("pino");
 const qrcode = require("qrcode-terminal");
+const QRCode = require("qrcode");
 const {
   default: makeWASocket,
   DisconnectReason,
@@ -24,6 +25,7 @@ if (!API_KEY) {
 
 let sock = null;
 let isConnected = false;
+let latestQr = null;
 let reconnectTimer = null;
 
 function normalizeDigits(raw) {
@@ -83,12 +85,14 @@ async function startWhatsAppSocket() {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        console.log("\n[WHATSAPP] Scan this QR code with WhatsApp -> Linked Devices:\n");
+        latestQr = qr;
+        console.log("\n[WHATSAPP] QR updated. Scan in logs or open /qr?key=...\n");
         qrcode.generate(qr, { small: true });
       }
 
       if (connection === "open") {
         isConnected = true;
+        latestQr = null;
         console.log("[WHATSAPP] Connected and ready to send job digests.");
       } else if (connection === "close") {
         isConnected = false;
@@ -96,6 +100,7 @@ async function startWhatsAppSocket() {
         const loggedOut = statusCode === DisconnectReason.loggedOut;
 
         if (loggedOut) {
+          latestQr = null;
           console.warn(
             "[WHATSAPP] Device logged out. Delete whatsapp-service/auth_info and restart to scan a new QR code."
           );
@@ -128,6 +133,29 @@ app.get("/health", (req, res) => {
   return res.status(200).json({ ok: true, connected: Boolean(isConnected) });
 });
 
+// Protected QR image endpoint for browser scanning on Render
+app.get("/qr", async (req, res) => {
+  const provided = req.header("x-api-key") || String(req.query.key || "");
+  if (!API_KEY || !provided || !timingSafeEquals(provided, API_KEY)) {
+    return res.status(401).send("Unauthorized");
+  }
+  if (isConnected) {
+    return res.send("<h3>WhatsApp already connected.</h3>");
+  }
+  if (!latestQr) {
+    return res
+      .status(404)
+      .send("<h3>No QR available yet. Wait a few seconds and refresh.</h3>");
+  }
+  try {
+    const pngBuffer = await QRCode.toBuffer(latestQr, { width: 320, margin: 2 });
+    res.setHeader("Cache-Control", "no-store");
+    return res.type("png").send(pngBuffer);
+  } catch (err) {
+    return res.status(500).send("Failed to render QR image.");
+  }
+});
+
 app.get("/status", requireApiKey, (req, res) => {
   return res.json({ connected: Boolean(isConnected) });
 });
@@ -151,7 +179,7 @@ app.post("/send", requireApiKey, async (req, res) => {
     return res.status(503).json({
       ok: false,
       sent: false,
-      error: "WhatsApp client is not connected yet. Scan the QR code in the terminal.",
+      error: "WhatsApp client is not connected yet. Scan the QR code in the terminal or /qr.",
     });
   }
 
