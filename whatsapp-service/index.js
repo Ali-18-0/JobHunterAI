@@ -12,7 +12,7 @@ const {
   useMultiFileAuthState,
 } = require("@whiskeysockets/baileys");
 
-const PORT = Number(process.env.WHATSAPP_SERVICE_PORT || 3001);
+const PORT = Number(process.env.PORT || process.env.WHATSAPP_SERVICE_PORT || 3001);
 const API_KEY = (process.env.WHATSAPP_SERVICE_API_KEY || "").trim();
 const AUTH_DIR = path.join(__dirname, "auth_info");
 
@@ -123,6 +123,11 @@ async function startWhatsAppSocket() {
 const app = express();
 app.use(express.json({ limit: "256kb" }));
 
+// Public health check for UptimeRobot (keeps Render free tier awake)
+app.get("/health", (req, res) => {
+  return res.status(200).json({ ok: true, connected: Boolean(isConnected) });
+});
+
 app.get("/status", requireApiKey, (req, res) => {
   return res.json({ connected: Boolean(isConnected) });
 });
@@ -182,7 +187,7 @@ app.post("/send", requireApiKey, async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`[WHATSAPP] Gateway listening on http://127.0.0.1:${PORT}`);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[WHATSAPP] Gateway listening on port ${PORT}`);
   startWhatsAppSocket();
 });
