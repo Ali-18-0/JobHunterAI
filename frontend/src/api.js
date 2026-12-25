@@ -98,6 +98,10 @@ export const fetchSettings = () => API.get("/settings").then((r) => r.data);
 export const updateSettings = (data) => API.put("/settings", data).then((r) => r.data);
 export const testTelegram = (message) => API.post("/settings/test-telegram", { message }).then((r) => r.data);
 export const testEmail = () => API.post("/email/test").then((r) => r.data);
+export const fetchWhatsAppAvailability = (force = false) =>
+  API.get("/api/whatsapp/availability", {
+    params: force ? { force: true } : undefined,
+  }).then((r) => r.data);
 export const testAI = (data) => API.post("/ai/test", data).then((r) => r.data);
 export const testJSearch = (data) => API.post("/jsearch/test", data).then((r) => r.data);
 export const testGeminiGrounding = (data) =>

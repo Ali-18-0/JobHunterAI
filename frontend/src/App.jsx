@@ -33,6 +33,7 @@ import {
   updateSettings,
   testTelegram,
   testEmail,
+  fetchWhatsAppAvailability,
   testAI,
   testJSearch,
   testGeminiGrounding,
@@ -861,6 +862,11 @@ export default function App() {
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [timerIntervalDraft, setTimerIntervalDraft] = useState(0);
   const [savingTimer, setSavingTimer] = useState(false);
+  const [waAvailability, setWaAvailability] = useState({
+    available: true,
+    reason: null,
+    checked: false,
+  });
   const [profileAvatar, setProfileAvatar] = useState("");
   const [avatarUrlInput, setAvatarUrlInput] = useState("");
   const loadAllRef = useRef(null);
@@ -1229,13 +1235,14 @@ export default function App() {
         job_type: jobTypeFilter || undefined,
         status: statusFilter || undefined,
       };
-      const [s, j, gj, c, cfg, lg] = await Promise.all([
+      const [s, j, gj, c, cfg, lg, waAvail] = await Promise.all([
         fetchStats(),
         fetchJobs(jobParams),
         fetchGroupedJobs(jobParams).catch(() => null),
         fetchCVs(),
         fetchSettings(),
         fetchAgentLogs(),
+        fetchWhatsAppAvailability().catch(() => ({ available: false, reason: "service_down" })),
       ]);
       setStats(s);
       setJobs(j);
@@ -1243,6 +1250,13 @@ export default function App() {
       setCvs(c);
       setSettings(normalizeSettingsState(cfg || {}));
       setLogs(lg);
+      if (waAvail && typeof waAvail.available === "boolean") {
+        setWaAvailability({
+          available: waAvail.available,
+          reason: waAvail.reason || null,
+          checked: true,
+        });
+      }
 
       const rawSavedInterval = Number(cfg?.scan_interval_seconds) || 0;
       const autoOn = Boolean(cfg?.auto_search_enabled) && rawSavedInterval > 0;
@@ -1655,6 +1669,38 @@ export default function App() {
       clearInterval(pollInterval);
       document.removeEventListener("visibilitychange", onFocusOrVis);
       window.removeEventListener("focus", onFocusOrVis);
+    };
+  }, [user, activeTab]);
+
+  // Re-check WhatsApp gateway availability on Email & WhatsApp tab open + 45s background polling
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    const refreshWaStatus = (force = false) => {
+      fetchWhatsAppAvailability(force)
+        .then((res) => {
+          if (active && res && typeof res.available === "boolean") {
+            setWaAvailability({
+              available: res.available,
+              reason: res.reason || null,
+              checked: true,
+            });
+          }
+        })
+        .catch(() => {
+          if (active) {
+            setWaAvailability({ available: false, reason: "service_down", checked: true });
+          }
+        });
+    };
+
+    if (activeTab === "email") {
+      refreshWaStatus(true);
+    }
+    const id = setInterval(() => refreshWaStatus(false), 45000);
+    return () => {
+      active = false;
+      clearInterval(id);
     };
   }, [user, activeTab]);
 
@@ -6269,83 +6315,134 @@ export default function App() {
                 </div>
               </div>
             </div>
-            <div className="bg-[#DCFCE7]/90 p-5 sm:p-7 rounded-3xl border border-emerald-200/90 shadow-sm space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
-                  WhatsApp Alerts
-                </h2>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`text-xs font-extrabold px-2.5 py-1 rounded-full border ${
-                      (settings.whatsapp_daily_used ?? 0) >= (settings.whatsapp_daily_limit ?? 4)
-                        ? "bg-rose-100 text-rose-800 border-rose-300"
-                        : "bg-[#FFEDD5] text-orange-900 border-orange-300/80"
+            {(() => {
+              const isWaLocked = waAvailability.checked && !waAvailability.available;
+              return (
+                <div
+                  className={`p-5 sm:p-7 rounded-3xl shadow-sm space-y-5 transition-all ${
+                    isWaLocked
+                      ? "bg-white/92 border-2 border-dashed border-sky-200"
+                      : "bg-[#DCFCE7]/90 border border-emerald-200/90"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 flex items-center gap-2">
+                      {isWaLocked && <Lock size={18} className="text-sky-600 shrink-0" />}
+                      WhatsApp Alerts
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isWaLocked ? (
+                        <span className="inline-flex items-center gap-1.5 text-xs font-extrabold px-3 py-1 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
+                          <Lock size={12} /> Currently unavailable
+                        </span>
+                      ) : (
+                        <>
+                          <span
+                            className={`text-xs font-extrabold px-2.5 py-1 rounded-full border ${
+                              (settings.whatsapp_daily_used ?? 0) >=
+                              (settings.whatsapp_daily_limit ?? 4)
+                                ? "bg-rose-100 text-rose-800 border-rose-300"
+                                : "bg-[#FFEDD5] text-orange-900 border-orange-300/80"
+                            }`}
+                          >
+                            Daily Limit: {settings.whatsapp_daily_used ?? 0} /{" "}
+                            {settings.whatsapp_daily_limit ?? 4}
+                          </span>
+                          <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-white/85 text-emerald-800 border border-emerald-200">
+                            Job Digests
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {isWaLocked ? (
+                    <div className="rounded-2xl border border-sky-200 bg-sky-50/80 px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm font-semibold text-sky-900">
+                      <Lock size={15} className="text-sky-600 shrink-0 mt-0.5" />
+                      <span>
+                        Currently unavailable — your saved WhatsApp number and alert setting are
+                        preserved and will automatically re-enable once the service is back online.
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="text-xs font-medium text-emerald-950/75 -mt-2">
+                      Up to 4 WhatsApp alerts per day (resets at 12:00 AM). Scans and Email are
+                      unlimited.
+                    </p>
+                  )}
+
+                  <div
+                    className={`grid grid-cols-1 md:grid-cols-2 gap-4 items-center ${
+                      isWaLocked ? "opacity-65" : ""
                     }`}
                   >
-                    Daily Limit: {settings.whatsapp_daily_used ?? 0} / {settings.whatsapp_daily_limit ?? 4}
-                  </span>
-                  <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-white/85 text-emerald-800 border border-emerald-200">
-                    Job Digests
-                  </span>
-                </div>
-              </div>
-              <p className="text-xs font-medium text-emerald-950/75 -mt-2">
-                Up to 4 WhatsApp alerts per day (resets at 12:00 AM). Scans and Email are unlimited.
-              </p>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
-                <div>
-                  <label className="block text-sm font-bold text-slate-800 mb-1.5">
-                    WhatsApp Number
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="923001234567 or 03001234567"
-                    value={settings.whatsapp_number || ""}
-                    onChange={(e) =>
-                      setSettings({ ...settings, whatsapp_number: e.target.value })
-                    }
-                    className="w-full border border-emerald-300/90 rounded-xl px-4 py-3 text-sm sm:text-base text-slate-900 bg-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                  />
-                </div>
-
-                <div className="md:pt-6">
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={Boolean(settings.whatsapp_alerts_enabled)}
-                    onClick={() =>
-                      setSettings({
-                        ...settings,
-                        whatsapp_alerts_enabled: !settings.whatsapp_alerts_enabled,
-                      })
-                    }
-                    className="flex items-center gap-3 cursor-pointer group text-left"
-                  >
-                    <span
-                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors border ${
-                        settings.whatsapp_alerts_enabled
-                          ? "bg-emerald-500 border-emerald-400"
-                          : "bg-slate-800 border-slate-700"
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                          settings.whatsapp_alerts_enabled ? "translate-x-6" : "translate-x-1"
+                    <div>
+                      <label className="block text-sm font-bold text-slate-800 mb-1.5">
+                        WhatsApp Number
+                      </label>
+                      <input
+                        type="text"
+                        disabled={isWaLocked}
+                        placeholder="923001234567 or 03001234567"
+                        value={settings.whatsapp_number || ""}
+                        onChange={(e) => {
+                          if (isWaLocked) return;
+                          setSettings({ ...settings, whatsapp_number: e.target.value });
+                        }}
+                        className={`w-full rounded-xl px-4 py-3 text-sm sm:text-base placeholder:text-slate-400 focus:outline-none ${
+                          isWaLocked
+                            ? "border border-slate-200 text-slate-500 bg-slate-50 cursor-not-allowed"
+                            : "border border-emerald-300/90 text-slate-900 bg-white focus:ring-2 focus:ring-emerald-500"
                         }`}
                       />
-                    </span>
-                    <span className="text-sm sm:text-base font-bold text-slate-900 group-hover:text-emerald-950 transition">
-                      Enable WhatsApp Job Digests
-                    </span>
-                  </button>
-                </div>
-              </div>
+                    </div>
 
-              <p className="text-xs sm:text-sm text-emerald-950/75">
-                Receive one combined job digest per scan. Respects your selected auto-scan timer; manual scans are not locked.
-              </p>
-            </div>
+                    <div className="md:pt-6">
+                      <button
+                        type="button"
+                        role="switch"
+                        disabled={isWaLocked}
+                        aria-checked={Boolean(settings.whatsapp_alerts_enabled)}
+                        onClick={() => {
+                          if (isWaLocked) return;
+                          setSettings({
+                            ...settings,
+                            whatsapp_alerts_enabled: !settings.whatsapp_alerts_enabled,
+                          });
+                        }}
+                        className={`flex items-center gap-3 text-left ${
+                          isWaLocked ? "cursor-not-allowed" : "cursor-pointer group"
+                        }`}
+                      >
+                        <span
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors border ${
+                            settings.whatsapp_alerts_enabled
+                              ? "bg-emerald-500 border-emerald-400"
+                              : "bg-slate-400 border-slate-500"
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                              settings.whatsapp_alerts_enabled ? "translate-x-6" : "translate-x-1"
+                            }`}
+                          />
+                        </span>
+                        <span className="text-sm sm:text-base font-bold text-slate-900 transition">
+                          Enable WhatsApp Job Digests
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isWaLocked && (
+                    <p className="text-xs sm:text-sm text-emerald-950/75">
+                      Receive one combined job digest per scan. Respects your selected auto-scan
+                      timer; manual scans are not locked.
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
               </>
             )}
 

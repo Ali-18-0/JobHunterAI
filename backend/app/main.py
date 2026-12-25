@@ -1,6 +1,7 @@
 from typing import List, Optional
 from pydantic import BaseModel
 import os
+import time
 import json
 import math
 import hmac
@@ -128,11 +129,62 @@ async def _disabled_telegram_dispatcher(*args, **kwargs):
 
 _orig_agent_send_whatsapp_digest = _agent_module.send_whatsapp_digest
 
+_WHATSAPP_AVAIL_CACHE = {"ts": 0.0, "data": None}
+_WHATSAPP_AVAIL_TTL_SECONDS = 20.0
+
+
+async def check_whatsapp_availability(force_refresh: bool = False) -> dict:
+    """Check WHATSAPP_SERVICE_URL/health with ~3s timeout and ~20s in-memory cache."""
+    import httpx
+
+    now_mono = time.monotonic()
+    cached = _WHATSAPP_AVAIL_CACHE.get("data")
+    if (
+        not force_refresh
+        and cached is not None
+        and (now_mono - float(_WHATSAPP_AVAIL_CACHE.get("ts") or 0.0)) < _WHATSAPP_AVAIL_TTL_SECONDS
+    ):
+        return dict(cached)
+
+    base_url = (os.getenv("WHATSAPP_SERVICE_URL") or "").strip().rstrip("/")
+    if not base_url:
+        result = {"available": False, "reason": "service_down"}
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(f"{base_url}/health")
+            if resp.status_code == 200:
+                try:
+                    payload = resp.json()
+                except Exception:
+                    payload = {}
+                if isinstance(payload, dict) and payload.get("connected") is True:
+                    result = {"available": True}
+                else:
+                    result = {"available": False, "reason": "disconnected"}
+            else:
+                result = {"available": False, "reason": "service_down"}
+        except Exception:
+            result = {"available": False, "reason": "service_down"}
+
+    _WHATSAPP_AVAIL_CACHE["ts"] = now_mono
+    _WHATSAPP_AVAIL_CACHE["data"] = dict(result)
+    return dict(result)
+
 
 async def _quota_enforced_whatsapp_digest(phone_number, matched_jobs, recipient_name="User", *args, **kwargs):
     uid = _CURRENT_SCAN_USER_ID.get()
     db_q = SessionLocal()
     try:
+        # Gracefully skip WhatsApp delivery when gateway is down or disconnected
+        # without throwing errors, consuming quota, or altering saved user preferences.
+        avail = await check_whatsapp_availability()
+        if not avail.get("available"):
+            print(
+                f"[WHATSAPP ALERT] Skipping digest delivery: service unavailable (reason={avail.get('reason')})."
+            )
+            return False
+
         user_obj = None
         if uid is not None:
             user_obj = db_q.query(User).filter(User.id == uid).first()
@@ -2635,6 +2687,14 @@ async def jsearch_connection_test(
             return {"ok": False, "quota_exceeded": False, "error": detail or f"HTTP {resp.status_code}"}
     except Exception as e:
         return {"ok": False, "quota_exceeded": False, "error": f"{type(e).__name__}: {e}"}
+
+
+@app.get("/api/whatsapp/availability")
+async def whatsapp_availability(
+    force: bool = False,
+    current_user: User = Depends(get_current_user),
+):
+    return await check_whatsapp_availability(force_refresh=force)
 
 
 @app.post("/email/test")
