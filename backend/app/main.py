@@ -456,6 +456,63 @@ try:
                 {"mid": "2026_12_reset_onboarding_all_v6"},
             )
             print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users including admins (v6).")
+
+        # One-time idempotent cross-platform migration (v7): reset onboarding once for ALL users & admins (web + mobile)
+        onb_v7_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_cross_platform_v7"},
+        ).fetchone()
+        if not onb_v7_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_cross_platform_v7"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users & admins (cross-platform v7).")
+
+        # One-time idempotent migration (v8): reset shared onboarding tour once for ALL users & admins
+        onb_v8_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_tour_v8"},
+        ).fetchone()
+        if not onb_v8_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_tour_v8"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users & admins (tour v8).")
+
+        # One-time idempotent migration (v9): reset shared onboarding setup screen once for ALL users & admins
+        onb_v9_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_all_v9"},
+        ).fetchone()
+        if not onb_v9_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_all_v9"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users & admins (v9).")
 except Exception as _mig_err:
     print(f"[MIGRATION WARNING] auto-scan reset skipped: {_mig_err}")
 
@@ -497,6 +554,12 @@ ACTIVE_USER_LAST_SEEN = {}
 IDLE_TIMEOUT_SECONDS = 10 * 60  # 10 minutes for Web sessions (mobile sessions remain persistent)
 
 
+def _is_mobile_request(request: Optional[Request]) -> bool:
+    if request is None:
+        return False
+    return (request.headers.get("X-Client-Platform") or "").strip().lower() == "mobile"
+
+
 @app.middleware("http")
 async def sliding_session_middleware(request: Request, call_next):
     auth_header = request.headers.get("Authorization", "")
@@ -507,7 +570,10 @@ async def sliding_session_middleware(request: Request, call_next):
             payload = decode_access_token(token)
             user_id = str(payload.get("sub", ""))
             now = datetime.utcnow()
-            if client_platform != "mobile":
+            is_mobile_client = (
+                client_platform == "mobile" or payload.get("client") == "mobile"
+            )
+            if not is_mobile_client:
                 last_seen = ACTIVE_USER_LAST_SEEN.get(user_id)
                 if last_seen and (now - last_seen).total_seconds() > IDLE_TIMEOUT_SECONDS:
                     ACTIVE_USER_LAST_SEEN.pop(user_id, None)
@@ -1080,7 +1146,11 @@ def register_user(payload: UserRegister, db: Session = Depends(get_db)):
 
 
 @app.post("/auth/verify-register-otp", response_model=TokenOut)
-def verify_register_otp(payload: RegisterVerifyOTP, db: Session = Depends(get_db)):
+def verify_register_otp(
+    payload: RegisterVerifyOTP,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
     email_clean = payload.email.strip().lower()
     record = _verify_otp_record(
         REGISTER_OTP_STORE,
@@ -1115,7 +1185,10 @@ def verify_register_otp(payload: RegisterVerifyOTP, db: Session = Depends(get_db
     get_user_settings(db, new_user.id)
     ACTIVE_USER_LAST_SEEN[str(new_user.id)] = datetime.utcnow()
 
-    token = create_access_token(data={"sub": str(new_user.id), "role": new_user.role})
+    token = create_access_token(
+        data={"sub": str(new_user.id), "role": new_user.role},
+        persistent_mobile=_is_mobile_request(request),
+    )
     return TokenOut(access_token=token, user=new_user, requires_2fa=False)
 
 
@@ -1374,12 +1447,19 @@ async def login_user(payload: UserLogin, request: Request = None, db: Session = 
 
     ACTIVE_USER_LAST_SEEN[str(user.id)] = datetime.utcnow()
     _mark_user_presence(db, user, status="online")
-    token = create_access_token(data={"sub": str(user.id), "role": user.role})
+    token = create_access_token(
+        data={"sub": str(user.id), "role": user.role},
+        persistent_mobile=_is_mobile_request(request),
+    )
     return TokenOut(access_token=token, user=user, requires_2fa=False)
 
 
 @app.post("/auth/verify-admin-otp", response_model=TokenOut)
-def verify_admin_otp(payload: AdminOTPVerify, db: Session = Depends(get_db)):
+def verify_admin_otp(
+    payload: AdminOTPVerify,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
     email_clean = payload.email.strip().lower()
     record = _verify_otp_record(
         ADMIN_OTP_STORE,
@@ -1397,12 +1477,19 @@ def verify_admin_otp(payload: AdminOTPVerify, db: Session = Depends(get_db)):
 
     ACTIVE_USER_LAST_SEEN[str(user.id)] = datetime.utcnow()
     _mark_user_presence(db, user, status="online")
-    token = create_access_token(data={"sub": str(user.id), "role": user.role})
+    token = create_access_token(
+        data={"sub": str(user.id), "role": user.role},
+        persistent_mobile=_is_mobile_request(request),
+    )
     return TokenOut(access_token=token, user=user, requires_2fa=False)
 
 
 @app.post("/auth/verify-user-otp", response_model=TokenOut)
-def verify_user_otp(payload: UserOTPVerify, db: Session = Depends(get_db)):
+def verify_user_otp(
+    payload: UserOTPVerify,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
     email_clean = payload.email.strip().lower()
     record = _verify_otp_record(
         USER_2FA_OTP_STORE,
@@ -1420,7 +1507,10 @@ def verify_user_otp(payload: UserOTPVerify, db: Session = Depends(get_db)):
 
     ACTIVE_USER_LAST_SEEN[str(user.id)] = datetime.utcnow()
     _mark_user_presence(db, user, status="online")
-    token = create_access_token(data={"sub": str(user.id), "role": user.role})
+    token = create_access_token(
+        data={"sub": str(user.id), "role": user.role},
+        persistent_mobile=_is_mobile_request(request),
+    )
     return TokenOut(access_token=token, user=user, requires_2fa=False)
 
 

@@ -44,20 +44,34 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+def create_access_token(
+    data: dict,
+    expires_delta: Optional[timedelta] = None,
+    persistent_mobile: bool = False,
+) -> str:
     to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
-    to_encode.update({
-        "exp": expire,
-        "boot_id": SERVER_BOOT_ID,
-    })
+    if persistent_mobile:
+        # Mobile sessions are persistent until explicit Sign Out or admin suspension/deletion.
+        to_encode.update({
+            "client": "mobile",
+            "persistent": True,
+        })
+    else:
+        expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+        to_encode.update({
+            "exp": expire,
+            "boot_id": SERVER_BOOT_ID,
+        })
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
 def decode_access_token(token: str) -> dict:
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        if payload.get("boot_id") != SERVER_BOOT_ID:
+        is_persistent_mobile = (
+            payload.get("client") == "mobile" and payload.get("persistent") is True
+        )
+        if not is_persistent_mobile and payload.get("boot_id") != SERVER_BOOT_ID:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Session invalidated because the server restarted. Please sign in again.",
