@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,6 +14,7 @@ import {
   Layers,
   Lock,
   Mail,
+  MessageCircle,
   RefreshCw,
   Send,
   Sparkles,
@@ -22,6 +23,7 @@ import {
 } from "lucide-react";
 import {
   completeOnboarding,
+  fetchWhatsAppAvailability,
   testAI,
   testEmail,
   updateSettings,
@@ -29,7 +31,7 @@ import {
 } from "../api";
 import RecipientEmailsInput from "./RecipientEmailsInput";
 
-const TOTAL_STEPS = 8;
+const TOTAL_STEPS = 9;
 
 const CITY_OPTIONS = [
   "Overall Pakistan",
@@ -147,11 +149,67 @@ export default function OnboardingWizard({
   const [cvError, setCvError] = useState("");
   const cvInputRef = useRef(null);
 
-  // Step 4: Email Alerts state
+  // Step 3: WhatsApp AI Agent & Alerts state
+  const [waNumber, setWaNumber] = useState(settings?.whatsapp_number || "");
+  const [waAlertsEnabled, setWaAlertsEnabled] = useState(
+    settings?.whatsapp_number ? Boolean(settings?.whatsapp_alerts_enabled) : true
+  );
+  const [waDirty, setWaDirty] = useState(false);
+  const [waSavedInWizard, setWaSavedInWizard] = useState(
+    Boolean((settings?.whatsapp_number || "").trim())
+  );
+  const [waError, setWaError] = useState("");
+  const [waAvailable, setWaAvailable] = useState(true);
+  const [waPromptMode, setWaPromptMode] = useState(null); // "skip" | "step3-next" | null
+
+  useEffect(() => {
+    let active = true;
+    fetchWhatsAppAvailability(false)
+      .then((res) => {
+        if (active && res && typeof res.available === "boolean") {
+          setWaAvailable(res.available);
+        }
+      })
+      .catch(() => {
+        if (active) setWaAvailable(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const hasSavedWhatsApp = Boolean(waSavedInWizard || (settings?.whatsapp_number || "").trim());
+  const hasSavedAndEnabledWhatsApp = Boolean(hasSavedWhatsApp && waAlertsEnabled);
+  const postOnbWaStorageKey = `jobhunter_post_onb_wa_v3_${user?.id || user?.email || "user"}`;
+  const pendingCompletePayloadRef = useRef(null);
+
+  const finalizeOrShowSecondPopup = async (completionPayload) => {
+    let alreadyDismissed = false;
+    try {
+      alreadyDismissed = localStorage.getItem(postOnbWaStorageKey) === "done";
+    } catch {
+      alreadyDismissed = false;
+    }
+    if (!hasSavedAndEnabledWhatsApp && !alreadyDismissed) {
+      pendingCompletePayloadRef.current = completionPayload;
+      setWaPromptMode("post-close");
+      return;
+    }
+    await onComplete?.(completionPayload);
+  };
+
+  // Step 5: Email Alerts state
   const [emailEnabled, setEmailEnabled] = useState(Boolean(settings?.email_enabled));
   const [recipientEmails, setRecipientEmails] = useState(
     settings?.recipient_emails || user?.email || ""
   );
+  const [emailSlots, setEmailSlots] = useState(() => {
+    if (Array.isArray(settings?.recipient_email_slots) && settings.recipient_email_slots.length > 0) {
+      return settings.recipient_email_slots;
+    }
+    const primary = (user?.email || "").trim();
+    return primary ? [{ email: primary, enabled: true, locked: true }] : [];
+  });
   const [emailDirty, setEmailDirty] = useState(false);
   const [emailTesting, setEmailTesting] = useState(false);
   const [emailStatusMsg, setEmailStatusMsg] = useState("");
@@ -248,6 +306,7 @@ export default function OnboardingWizard({
   };
 
   const persistPendingSettings = async ({
+    includeWhatsApp = false,
     includeEmail,
     includeTimer,
     includeCategory = false,
@@ -256,8 +315,18 @@ export default function OnboardingWizard({
     const updates = {};
     const newlySaved = [];
 
+    if (includeWhatsApp) {
+      const cleanWa = waNumber.trim();
+      if (cleanWa) {
+        updates.whatsapp_number = cleanWa;
+        updates.whatsapp_alerts_enabled = Boolean(waAlertsEnabled);
+        newlySaved.push("WhatsApp Alerts");
+      }
+    }
+
     if (includeEmail) {
       updates.email_enabled = Boolean(emailEnabled);
+      updates.recipient_email_slots = emailSlots;
       updates.recipient_emails = recipientEmails.trim();
       newlySaved.push("Email Alerts");
     }
@@ -316,6 +385,10 @@ export default function OnboardingWizard({
       ...updates,
     });
 
+    if (includeWhatsApp && waNumber.trim()) {
+      setWaDirty(false);
+      setWaSavedInWizard(true);
+    }
     if (includeEmail) setEmailDirty(false);
     if (includeTimer) setTimerDirty(false);
     if (includeCategory) setCategoryDirty(false);
@@ -475,7 +548,28 @@ export default function OnboardingWizard({
     setGlobalError("");
     setCategoryError("");
     try {
-      if (step === 4 && emailDirty) {
+      if (step === 3) {
+        const cleanWa = waNumber.trim();
+        const digitsOnly = cleanWa.replace(/\D/g, "");
+        if (cleanWa) {
+          if (digitsOnly.length < 10 || digitsOnly.length > 15) {
+            setWaError("Enter a valid WhatsApp number (10–15 digits, e.g. 03001234567 or 923001234567).");
+            return;
+          }
+          setWaError("");
+          setBusyAction("next");
+          await persistPendingSettings({
+            includeWhatsApp: true,
+            includeEmail: false,
+            includeTimer: false,
+            includeCategory: false,
+            includeAi: false,
+          });
+        } else if (!hasSavedWhatsApp) {
+          setWaPromptMode("step3-next");
+          return;
+        }
+      } else if (step === 5 && emailDirty) {
         setBusyAction("next");
         await persistPendingSettings({
           includeEmail: true,
@@ -483,7 +577,7 @@ export default function OnboardingWizard({
           includeCategory: false,
           includeAi: false,
         });
-      } else if (step === 5 && timerDirty) {
+      } else if (step === 6 && timerDirty) {
         setBusyAction("next");
         await persistPendingSettings({
           includeEmail: false,
@@ -491,7 +585,7 @@ export default function OnboardingWizard({
           includeCategory: false,
           includeAi: false,
         });
-      } else if (step === 7 && categoryDirty) {
+      } else if (step === 8 && categoryDirty) {
         if (filterBlock === "non_it" && nonItField === "Other" && !nonItCustomField.trim()) {
           setCategoryError("Please enter your custom field name when 'Other' is selected.");
           return;
@@ -507,7 +601,9 @@ export default function OnboardingWizard({
       transitionToStep(step + 1);
     } catch (err) {
       const msg = err?.response?.data?.detail || "Could not save this step. Please try again.";
-      if (step === 7) {
+      if (step === 3) {
+        setWaError(typeof msg === "string" ? msg : "Could not save WhatsApp number.");
+      } else if (step === 8) {
         setCategoryError(typeof msg === "string" ? msg : "Could not save category preferences.");
       } else {
         setGlobalError(msg);
@@ -517,8 +613,7 @@ export default function OnboardingWizard({
     }
   };
 
-  // Top-right "Skip Setup" — partial-save any valid dirty/completed steps, then mark onboarding complete
-  const handleSkipEntireSetup = async () => {
+  const executeSkipCompletion = async ({ includeWaOverride = false } = {}) => {
     setGlobalError("");
     setBusyAction("skip");
     try {
@@ -528,6 +623,7 @@ export default function OnboardingWizard({
       const canPersistAiOnSkip =
         aiDirty && (!aiEnabled || aiProvider === "ollama" || Boolean(aiApiKey.trim()));
       const extraSaved = await persistPendingSettings({
+        includeWhatsApp: includeWaOverride || (waDirty && Boolean(waNumber.trim())),
         includeEmail: emailDirty,
         includeTimer: timerDirty,
         includeCategory: canPersistCategoryOnSkip,
@@ -535,6 +631,10 @@ export default function OnboardingWizard({
       });
       await completeOnboarding();
       const allSaved = Array.from(new Set([...savedLabels, ...extraSaved]));
+      setWaPromptMode(null);
+      try {
+        localStorage.setItem(postOnbWaStorageKey, "done");
+      } catch {}
       await onComplete?.({ skipped: true, savedLabels: allSaved });
     } catch (err) {
       setGlobalError(err?.response?.data?.detail || "Could not complete skip. Please try again.");
@@ -543,7 +643,16 @@ export default function OnboardingWizard({
     }
   };
 
-  // Step 8: Skip & Finish (do NOT save unsaved AI form, keep earlier saved steps)
+  // Top-right "Skip Setup" — show second popup if WhatsApp is not saved + enabled
+  const handleSkipEntireSetup = async () => {
+    if (!hasSavedAndEnabledWhatsApp) {
+      setWaPromptMode("skip");
+      return;
+    }
+    await executeSkipCompletion();
+  };
+
+  // Step 9: Skip & Finish (do NOT save unsaved AI form, keep earlier saved steps)
   const handleSkipFinalStepAndFinish = async () => {
     setGlobalError("");
     setBusyAction("skip-finish");
@@ -559,7 +668,7 @@ export default function OnboardingWizard({
       });
       await completeOnboarding();
       const allSaved = Array.from(new Set([...savedLabels, ...extraSaved]));
-      await onComplete?.({ skipped: false, savedLabels: allSaved });
+      await finalizeOrShowSecondPopup({ skipped: false, savedLabels: allSaved });
     } catch (err) {
       setGlobalError(err?.response?.data?.detail || "Could not finish setup. Please try again.");
     } finally {
@@ -611,7 +720,7 @@ export default function OnboardingWizard({
       });
       await completeOnboarding();
       const allSaved = Array.from(new Set([...savedLabels, ...extraSaved]));
-      await onComplete?.({ skipped: false, savedLabels: allSaved });
+      await finalizeOrShowSecondPopup({ skipped: false, savedLabels: allSaved });
     } catch (err) {
       const msg =
         err?.response?.data?.detail ||
@@ -782,6 +891,20 @@ export default function OnboardingWizard({
                     </div>
                   </div>
 
+                  <div className="p-4 rounded-2xl bg-[#ECFDF5] border border-emerald-300 flex items-start gap-3.5">
+                    <div className="p-2.5 rounded-xl bg-white text-emerald-700 shrink-0 shadow-xs">
+                      <MessageCircle size={18} />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-extrabold text-[#0F172A]">
+                        WhatsApp AI Agent (Control Without Opening the App)
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Chat directly on WhatsApp to trigger scans, update cities/fields, upload CVs, run ATS checks, and get instant matched job digests.
+                      </p>
+                    </div>
+                  </div>
+
                   <div className="p-4 rounded-2xl bg-[#FCE7F3]/75 border border-pink-200 flex items-start gap-3.5">
                     <div className="p-2.5 rounded-xl bg-white text-pink-700 shrink-0 shadow-xs">
                       <Mail size={18} />
@@ -881,8 +1004,86 @@ export default function OnboardingWizard({
               </div>
             )}
 
-            {/* STEP 3: JOB SOURCES OVERVIEW (5 SOURCES) */}
+            {/* STEP 3: WHATSAPP AI AGENT & ALERTS */}
             {step === 3 && (
+              <div className="space-y-4">
+                <div>
+                  <h2 className="text-xl sm:text-2xl font-extrabold text-[#0F172A]">
+                    Connect WhatsApp AI Agent &amp; Alerts
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-600 mt-1">
+                    Save your WhatsApp number to chat with JobHunter AI, upload CVs, and receive matched job alerts directly on WhatsApp.
+                  </p>
+                </div>
+
+                {!waAvailable && (
+                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-900 flex items-start gap-2.5">
+                    <Lock size={16} className="shrink-0 mt-0.5 text-amber-700" />
+                    <div>
+                      <strong className="font-extrabold">Currently unavailable</strong> — the WhatsApp gateway is offline right now. You can still save your number or enable WhatsApp Alerts in Settings once the service is back online.
+                    </div>
+                  </div>
+                )}
+
+                {waSavedInWizard && (
+                  <div className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-[#DCFCE7] border border-emerald-200 text-emerald-900 text-xs font-bold">
+                    <CheckCircle size={16} className="shrink-0 text-emerald-700" />
+                    WhatsApp number saved ({waNumber}).
+                  </div>
+                )}
+
+                {waError && (
+                  <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs font-bold text-rose-700">
+                    {waError}
+                  </div>
+                )}
+
+                <div className="p-4 sm:p-5 rounded-2xl bg-[#ECFDF5]/80 border border-emerald-200 space-y-4">
+                  <div>
+                    <label className="block text-xs font-extrabold text-slate-700 mb-1.5">
+                      WhatsApp Phone Number
+                    </label>
+                    <input
+                      type="tel"
+                      value={waNumber}
+                      onChange={(e) => {
+                        setWaNumber(e.target.value);
+                        setWaDirty(true);
+                        setWaError("");
+                      }}
+                      placeholder="e.g. 03001234567 or 923001234567"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-emerald-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Up to 4 WhatsApp alerts per day (resets at 12:00 AM). Clicking Next saves your number immediately.
+                    </p>
+                  </div>
+
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-white border border-emerald-200/80 cursor-pointer">
+                    <div>
+                      <p className="text-xs sm:text-sm font-extrabold text-slate-900">
+                        Enable WhatsApp Alerts &amp; AI Assistant
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Receive matched job digests and control JobHunter AI from WhatsApp.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={waAlertsEnabled}
+                      onChange={(e) => {
+                        setWaAlertsEnabled(e.target.checked);
+                        setWaDirty(true);
+                      }}
+                      className="w-5 h-5 accent-emerald-600"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* STEP 4: JOB SOURCES OVERVIEW (5 SOURCES) */}
+            {step === 4 && (
               <div className="space-y-4">
                 <div>
                   <h2 className="text-xl sm:text-2xl font-extrabold text-[#0F172A]">
@@ -941,8 +1142,8 @@ export default function OnboardingWizard({
               </div>
             )}
 
-            {/* STEP 4: EMAIL ALERTS */}
-            {step === 4 && (
+            {/* STEP 5: EMAIL ALERTS */}
+            {step === 5 && (
               <div className="space-y-4">
                 <div>
                   <h2 className="text-xl sm:text-2xl font-extrabold text-[#0F172A]">
@@ -976,8 +1177,15 @@ export default function OnboardingWizard({
 
                   <RecipientEmailsInput
                     value={recipientEmails}
-                    onChange={(val) => {
-                      setRecipientEmails(val);
+                    slots={emailSlots}
+                    loginEmail={user?.email || ""}
+                    onSlotsChange={(nextSlots) => {
+                      setEmailSlots(nextSlots);
+                      const activeCsv = nextSlots
+                        .filter((s) => s.enabled && (s.email || "").trim())
+                        .map((s) => s.email.trim())
+                        .join(", ");
+                      setRecipientEmails(activeCsv);
                       setEmailDirty(true);
                     }}
                     maxEmails={5}
@@ -1001,8 +1209,8 @@ export default function OnboardingWizard({
               </div>
             )}
 
-            {/* STEP 5: AUTO-SCAN TIMER */}
-            {step === 5 && (
+            {/* STEP 6: AUTO-SCAN TIMER */}
+            {step === 6 && (
               <div className="space-y-4">
                 <div>
                   <h2 className="text-xl sm:text-2xl font-extrabold text-[#0F172A] flex items-center gap-2">
@@ -1048,7 +1256,7 @@ export default function OnboardingWizard({
             )}
 
             {/* STEP 6: PROFILE PICTURE (OPTIONAL) */}
-            {step === 6 && (
+            {step === 7 && (
               <div className="space-y-4">
                 <div>
                   <h2 className="text-xl sm:text-2xl font-extrabold text-[#0F172A]">
@@ -1119,8 +1327,8 @@ export default function OnboardingWizard({
               </div>
             )}
 
-            {/* STEP 7: FIELD & CATEGORY SELECTION (IT vs NON-IT) */}
-            {step === 7 && (
+            {/* STEP 8: FIELD & CATEGORY SELECTION (IT vs NON-IT) */}
+            {step === 8 && (
               <div className="space-y-4">
                 <div>
                   <h2 className="text-xl sm:text-2xl font-extrabold text-[#0F172A] flex items-center gap-2">
@@ -1369,8 +1577,8 @@ export default function OnboardingWizard({
               </div>
             )}
 
-            {/* STEP 8: AI / LLM SETUP (OPTIONAL) */}
-            {step === 8 && (
+            {/* STEP 9: AI / LLM SETUP (OPTIONAL) */}
+            {step === 9 && (
               <div className="space-y-4">
                 <div>
                   <h2 className="text-xl sm:text-2xl font-extrabold text-[#0F172A] flex items-center gap-2">
@@ -1545,6 +1753,147 @@ export default function OnboardingWizard({
             )}
           </div>
         </div>
+        {/* Conditional Post-Skip / Unsaved Step-3 WhatsApp Prompt */}
+        {waPromptMode && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+            <div className="bg-white rounded-3xl border border-emerald-200 shadow-2xl max-w-md w-full p-6 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-2xl bg-emerald-100 text-emerald-700 shrink-0">
+                  <MessageCircle size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-[#0F172A]">
+                    Add Your WhatsApp Number?
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                    This is our best feature and the core purpose of the app — chat with the AI agent, trigger scans, check CV ATS scores, and get instant matched job alerts directly on WhatsApp without opening the app.
+                  </p>
+                </div>
+              </div>
+
+              {!waAvailable && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs font-bold text-amber-900 leading-relaxed">
+                  WhatsApp is currently unavailable right now. We will notify you once it&apos;s live and show a prominent in-app banner on your next open. You can still save your number below or dismiss for now.
+                </div>
+              )}
+
+              {waError && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-bold text-rose-700">
+                  {waError}
+                </div>
+              )}
+
+              <input
+                type="tel"
+                value={waNumber}
+                onChange={(e) => {
+                  setWaNumber(e.target.value);
+                  setWaError("");
+                }}
+                placeholder="e.g. 03001234567 or 923001234567"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+              />
+
+              <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs font-bold text-slate-800 cursor-pointer">
+                <span>Enable WhatsApp Alerts &amp; AI Agent</span>
+                <input
+                  type="checkbox"
+                  checked={waAlertsEnabled}
+                  onChange={(e) => setWaAlertsEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-600"
+                />
+              </label>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={async () => {
+                    if (waPromptMode === "step3-next") {
+                      setWaPromptMode(null);
+                      transitionToStep(4);
+                    } else if (waPromptMode === "post-close") {
+                      try {
+                        localStorage.setItem(postOnbWaStorageKey, "done");
+                      } catch {}
+                      setWaPromptMode(null);
+                      await onComplete?.(
+                        pendingCompletePayloadRef.current || { skipped: false, savedLabels }
+                      );
+                    } else {
+                      await executeSkipCompletion({ includeWaOverride: false });
+                    }
+                  }}
+                  className="px-4 py-2 rounded-xl text-xs font-extrabold text-slate-600 hover:bg-slate-100 border border-slate-200 transition cursor-pointer"
+                >
+                  {!waAvailable ? "Got It" : "Maybe Later"}
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={async () => {
+                    const clean = waNumber.trim();
+                    const digits = clean.replace(/\D/g, "");
+                    if (!clean || digits.length < 10 || digits.length > 15) {
+                      setWaError("Enter a valid WhatsApp number (10–15 digits), or click Maybe Later.");
+                      return;
+                    }
+                    if (waPromptMode === "step3-next") {
+                      setBusyAction("next");
+                      try {
+                        await persistPendingSettings({
+                          includeWhatsApp: true,
+                          includeEmail: false,
+                          includeTimer: false,
+                          includeCategory: false,
+                          includeAi: false,
+                        });
+                        setWaPromptMode(null);
+                        transitionToStep(4);
+                      } catch (err) {
+                        setWaError(err?.response?.data?.detail || "Could not save WhatsApp number.");
+                      } finally {
+                        setBusyAction("");
+                      }
+                    } else if (waPromptMode === "post-close") {
+                      setBusyAction("skip");
+                      try {
+                        await persistPendingSettings({
+                          includeWhatsApp: true,
+                          includeEmail: false,
+                          includeTimer: false,
+                          includeCategory: false,
+                          includeAi: false,
+                        });
+                        try {
+                          localStorage.setItem(postOnbWaStorageKey, "done");
+                        } catch {}
+                        setWaPromptMode(null);
+                        const base = pendingCompletePayloadRef.current || { skipped: false, savedLabels };
+                        await onComplete?.({
+                          ...base,
+                          savedLabels: Array.from(new Set([...(base.savedLabels || []), "WhatsApp Alerts"])),
+                        });
+                      } catch (err) {
+                        setWaError(
+                          err?.response?.data?.detail ||
+                            "WhatsApp is currently unavailable — we will notify you once it's live."
+                        );
+                      } finally {
+                        setBusyAction("");
+                      }
+                    } else {
+                      await executeSkipCompletion({ includeWaOverride: true });
+                    }
+                  }}
+                  className="px-4 py-2 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-500 transition cursor-pointer"
+                >
+                  {isBusy ? "Saving..." : waPromptMode === "step3-next" ? "Save & Continue" : "Save & Enable"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

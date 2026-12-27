@@ -92,6 +92,7 @@ export const fetchCVs = () => API.get("/cvs").then((r) => r.data);
 export const uploadCV = (formData) =>
   API.post("/cvs", formData, { headers: { "Content-Type": "multipart/form-data" } }).then((r) => r.data);
 export const reanalyzeCV = (id) => API.post(`/cvs/${id}/reanalyze`).then((r) => r.data);
+export const atsCheckCV = (id) => API.post(`/cvs/${id}/ats-check`).then((r) => r.data);
 export const deleteCV = (id) => API.delete(`/cvs/${id}`).then((r) => r.data);
 
 export const fetchSettings = () => API.get("/settings").then((r) => r.data);
@@ -102,6 +103,9 @@ export const fetchWhatsAppAvailability = (force = false) =>
   API.get("/api/whatsapp/availability", {
     params: force ? { force: true } : undefined,
   }).then((r) => r.data);
+export const ackWhatsAppBackOnline = () =>
+  API.post("/api/whatsapp/ack-back-online").then((r) => r.data);
+export const fetchSyncRevision = () => API.get("/api/sync/revision").then((r) => r.data);
 export const testAI = (data) => API.post("/ai/test", data).then((r) => r.data);
 export const testJSearch = (data) => API.post("/jsearch/test", data).then((r) => r.data);
 export const testGeminiGrounding = (data) =>

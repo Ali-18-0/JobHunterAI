@@ -9,13 +9,26 @@ const QRCode = require("qrcode");
 const {
   default: makeWASocket,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } = require("@whiskeysockets/baileys");
 
 const PORT = Number(process.env.PORT || process.env.WHATSAPP_SERVICE_PORT || 3001);
 const API_KEY = (process.env.WHATSAPP_SERVICE_API_KEY || "").trim();
+const BACKEND_URL = (
+  process.env.BACKEND_URL ||
+  process.env.WHATSAPP_WEBHOOK_URL ||
+  "http://127.0.0.1:8000"
+)
+  .trim()
+  .replace(/\/+$/, "");
 const AUTH_DIR = path.join(__dirname, "auth_info");
+const MAX_CV_BYTES = 5 * 1024 * 1024; // 5 MB cap
+const ALLOWED_CV_MIMES = new Set([
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+]);
 
 if (!API_KEY) {
   console.warn(
@@ -59,6 +72,191 @@ function requireApiKey(req, res, next) {
   return next();
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendHumanReply(digits, replyText, fallbackJid = null) {
+  const cleanText = String(replyText || "").trim();
+  if (!cleanText || !isConnected || !sock) return;
+  // Random 1-2s delay to reduce anti-spam/ban risk
+  const delay = 1000 + Math.floor(Math.random() * 1000);
+  await sleepMs(delay);
+  try {
+    let targetJid = fallbackJid;
+    const resolved = await sock.onWhatsApp(digits);
+    if (resolved && resolved[0] && resolved[0].exists && resolved[0].jid) {
+      targetJid = resolved[0].jid;
+    }
+    if (targetJid) {
+      await sock.sendMessage(targetJid, { text: cleanText });
+    }
+  } catch (err) {
+    console.error(`[WHATSAPP] Failed sending reply to ${digits}:`, err?.message || err);
+  }
+}
+
+function extractIncomingDocument(messageObj) {
+  if (!messageObj) return null;
+  const unwrapped =
+    messageObj.ephemeralMessage?.message ||
+    messageObj.viewOnceMessage?.message ||
+    messageObj.viewOnceMessageV2?.message ||
+    messageObj;
+  if (unwrapped.documentMessage) {
+    return {
+      doc: unwrapped.documentMessage,
+      caption: unwrapped.documentMessage.caption || "",
+    };
+  }
+  if (unwrapped.documentWithCaptionMessage?.message?.documentMessage) {
+    const doc = unwrapped.documentWithCaptionMessage.message.documentMessage;
+    return { doc, caption: doc.caption || "" };
+  }
+  return null;
+}
+
+function extractIncomingText(messageObj) {
+  if (!messageObj) return "";
+  const unwrapped =
+    messageObj.ephemeralMessage?.message ||
+    messageObj.viewOnceMessage?.message ||
+    messageObj.viewOnceMessageV2?.message ||
+    messageObj;
+  return String(
+    unwrapped.conversation ||
+      unwrapped.extendedTextMessage?.text ||
+      ""
+  ).trim();
+}
+
+async function handleIncomingUpsertMessage(socket, msg) {
+  try {
+    if (!msg || !msg.key || !msg.message) return;
+    if (msg.key.fromMe) return;
+
+    const remoteJid = String(msg.key.remoteJid || "");
+    if (!remoteJid || remoteJid === "status@broadcast" || remoteJid.endsWith("@g.us")) {
+      return;
+    }
+
+    // Prefer remoteJidAlt when Baileys delivers a @lid JID
+    const rawSender =
+      remoteJid.endsWith("@lid") && msg.key.remoteJidAlt
+        ? String(msg.key.remoteJidAlt)
+        : remoteJid;
+    const digits = normalizeDigits(rawSender.split("@")[0]);
+    if (!digits || digits.length < 10 || digits.length > 15) return;
+
+    if (!API_KEY || !BACKEND_URL) {
+      console.warn("[WHATSAPP] Skipping incoming message: API_KEY or BACKEND_URL missing.");
+      return;
+    }
+
+    // 1. Check for Document / CV Upload (PDF / DOCX)
+    const docInfo = extractIncomingDocument(msg.message);
+    if (docInfo && docInfo.doc) {
+      const { doc, caption } = docInfo;
+      const fileName = String(doc.fileName || "resume.pdf").trim();
+      const lowerName = fileName.toLowerCase();
+      const mime = String(doc.mimetype || "").toLowerCase();
+      const isAllowedExt = lowerName.endsWith(".pdf") || lowerName.endsWith(".docx");
+      const isAllowedMime = ALLOWED_CV_MIMES.has(mime);
+
+      if (!isAllowedExt && !isAllowedMime) {
+        await sendHumanReply(
+          digits,
+          "❌ Only PDF and DOCX CV files are supported. Please send a .pdf or .docx resume.",
+          remoteJid
+        );
+        return;
+      }
+
+      const fileLen = Number(doc.fileLength || 0);
+      if (fileLen > MAX_CV_BYTES) {
+        await sendHumanReply(
+          digits,
+          "❌ File is too large. Please upload a PDF or DOCX CV under 5 MB.",
+          remoteJid
+        );
+        return;
+      }
+
+      const buffer = await downloadMediaMessage(
+        msg,
+        "buffer",
+        {},
+        {
+          logger: pino({ level: "silent" }),
+          reuploadRequest: socket.updateMediaMessage,
+        }
+      );
+
+      if (!buffer || buffer.length === 0 || buffer.length > MAX_CV_BYTES) {
+        await sendHumanReply(
+          digits,
+          "❌ Could not process file (must be non-empty and under 5 MB).",
+          remoteJid
+        );
+        return;
+      }
+
+      const form = new FormData();
+      form.append("phone_number", digits);
+      form.append("caption", String(caption || ""));
+      const resolvedMime =
+        mime ||
+        (lowerName.endsWith(".docx")
+          ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          : "application/pdf");
+      form.append("file", new Blob([buffer], { type: resolvedMime }), fileName);
+
+      const resp = await fetch(`${BACKEND_URL}/api/whatsapp/cv-upload`, {
+        method: "POST",
+        headers: { "x-api-key": API_KEY },
+        body: form,
+      });
+
+      if (resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        if (!data.ignored && data.reply_text) {
+          await sendHumanReply(digits, data.reply_text, remoteJid);
+        }
+      } else {
+        console.warn(`[WHATSAPP] Backend /api/whatsapp/cv-upload returned HTTP ${resp.status}`);
+      }
+      return;
+    }
+
+    // 2. Check for Text Message
+    const messageText = extractIncomingText(msg.message);
+    if (!messageText) return;
+
+    const resp = await fetch(`${BACKEND_URL}/api/whatsapp/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": API_KEY,
+      },
+      body: JSON.stringify({
+        phone_number: digits,
+        message_text: messageText,
+      }),
+    });
+
+    if (resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      if (!data.ignored && data.reply_text) {
+        await sendHumanReply(digits, data.reply_text, remoteJid);
+      }
+    } else {
+      console.warn(`[WHATSAPP] Backend /api/whatsapp/webhook returned HTTP ${resp.status}`);
+    }
+  } catch (err) {
+    console.error("[WHATSAPP] Incoming message handler error:", err?.message || err);
+  }
+}
+
 async function startWhatsAppSocket() {
   try {
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -80,6 +278,13 @@ async function startWhatsAppSocket() {
 
     sock = socket;
     socket.ev.on("creds.update", saveCreds);
+
+    socket.ev.on("messages.upsert", async ({ messages, type }) => {
+      if (type !== "notify" || !Array.isArray(messages)) return;
+      for (const msg of messages) {
+        await handleIncomingUpsertMessage(socket, msg);
+      }
+    });
 
     socket.ev.on("connection.update", (update) => {
       const { connection, lastDisconnect, qr } = update;

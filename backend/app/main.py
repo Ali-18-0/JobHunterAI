@@ -17,9 +17,9 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.utils import formataddr
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -51,9 +51,18 @@ from .notifier import (
 )
 from .llm_service import test_llm_connection
 from .cover_letter_service import generate_tailored_application
+from .ats_checker import run_ats_check
+from .whatsapp_agent import (
+    DISABLED_FEATURE_MSG as WA_DISABLED_FEATURE_MSG,
+    find_active_user_by_whatsapp,
+    get_primary_admin_groq_config,
+    handle_whatsapp_message,
+    record_scan_job_snapshot,
+)
 
 TELEGRAM_DISABLED_MESSAGE = "Currently unavailable in Pakistan — Coming Soon (Work in Progress)"
 WHATSAPP_DAILY_LIMIT = 4
+CURRENT_ONBOARDING_VERSION = 3
 ALLOWED_AUTO_SCAN_PRESETS = {
     "off": 0,
     "5h": 18000,   # 300 minutes
@@ -131,6 +140,19 @@ _orig_agent_send_whatsapp_digest = _agent_module.send_whatsapp_digest
 
 _WHATSAPP_AVAIL_CACHE = {"ts": 0.0, "data": None}
 _WHATSAPP_AVAIL_TTL_SECONDS = 20.0
+
+# Strictly per-user sync revision counter (never broadcast across users)
+_USER_SYNC_REVISIONS: dict[int, int] = {}
+
+
+def bump_user_sync_revision(user_id: int) -> int:
+    next_rev = int(_USER_SYNC_REVISIONS.get(user_id, 0)) + 1
+    _USER_SYNC_REVISIONS[user_id] = next_rev
+    return next_rev
+
+
+def get_user_sync_revision(user_id: int) -> int:
+    return int(_USER_SYNC_REVISIONS.get(user_id, 0))
 
 
 async def check_whatsapp_availability(force_refresh: bool = False) -> dict:
@@ -311,8 +333,12 @@ with engine.connect() as conn:
         "ALTER TABLE users ADD COLUMN feedback_30h_rating VARCHAR(40)",
         "ALTER TABLE users ADD COLUMN feedback_30h_comment TEXT",
         "ALTER TABLE users ADD COLUMN feedback_30h_submitted_at DATETIME",
+        "ALTER TABLE app_settings ADD COLUMN recipient_email_slots TEXT DEFAULT '[]'",
         "ALTER TABLE users ADD COLUMN onboarding_completed BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN onboarding_version INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN onboarding_completed_at TIMESTAMP",
+        "ALTER TABLE users ADD COLUMN wa_last_seen_available BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE users ADD COLUMN wa_back_online_notice_pending BOOLEAN DEFAULT FALSE",
         "ALTER TABLE app_settings ADD COLUMN scan_interval_seconds INTEGER DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN ai_enabled BOOLEAN DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN ai_provider VARCHAR(50) DEFAULT 'groq'",
@@ -565,6 +591,64 @@ try:
                 {"mid": "2026_12_reset_onboarding_all_v9"},
             )
             print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users & admins (v9).")
+
+        # One-time idempotent migration (v10): re-trigger onboarding with new WhatsApp AI Agent intro & Step 3 setup
+        onb_v10_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_reset_onboarding_whatsapp_v10"},
+        ).fetchone()
+        if not onb_v10_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_reset_onboarding_whatsapp_v10"},
+            )
+            print("[MIGRATION] Reset onboarding_completed to FALSE for ALL users & admins (WhatsApp onboarding v10).")
+        # One-time idempotent migration (v11): enforce onboarding_version = 2 for ALL existing users
+        onb_v11_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_onboarding_version_v2"},
+        ).fetchone()
+        if not onb_v11_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_version = 0, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_onboarding_version_v2"},
+            )
+            print("[MIGRATION] Reset onboarding_completed=FALSE & onboarding_version=0 for ALL users (v2).")
+
+        # One-time idempotent migration (v12): enforce onboarding_version = 3 for ALL existing + new users (post-onboarding WA popup)
+        onb_v12_applied = mig_conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE id = :mid"),
+            {"mid": "2026_12_onboarding_version_v3"},
+        ).fetchone()
+        if not onb_v12_applied:
+            mig_conn.execute(
+                text(
+                    "UPDATE users "
+                    "SET onboarding_completed = FALSE, "
+                    "    onboarding_version = 0, "
+                    "    onboarding_completed_at = NULL"
+                )
+            )
+            mig_conn.execute(
+                text("INSERT INTO schema_migrations (id) VALUES (:mid)"),
+                {"mid": "2026_12_onboarding_version_v3"},
+            )
+            print("[MIGRATION] Reset onboarding_completed=FALSE & onboarding_version=0 for ALL users (v3).")
 except Exception as _mig_err:
     print(f"[MIGRATION WARNING] auto-scan reset skipped: {_mig_err}")
 
@@ -653,6 +737,84 @@ def _parse_json_list(raw_val, default_list):
     return list(default_list)
 
 
+def normalize_email_slots(
+    raw_slots,
+    legacy_csv: Optional[str],
+    login_email: Optional[str],
+) -> list[dict]:
+    """
+    Build a normalized list of up to 5 email slots:
+      - Slot 1 is ALWAYS locked to the authenticated user's login_email (cannot be overwritten or deleted).
+      - Each slot stores {"email": str, "enabled": bool, "locked": bool}.
+      - Backward-compatible with legacy comma-separated `recipient_emails`.
+    """
+    primary = (login_email or "").strip()
+    primary_low = primary.lower()
+
+    parsed_in = []
+    if isinstance(raw_slots, list) and len(raw_slots) > 0:
+        for item in raw_slots:
+            if isinstance(item, dict):
+                e = str(item.get("email") or "").strip()
+                en = True if item.get("enabled") is None else bool(item.get("enabled"))
+                parsed_in.append({"email": e, "enabled": en})
+            elif hasattr(item, "email"):
+                e = str(getattr(item, "email", "") or "").strip()
+                en = bool(getattr(item, "enabled", True))
+                parsed_in.append({"email": e, "enabled": en})
+    elif isinstance(raw_slots, str) and raw_slots.strip() and raw_slots.strip() != "[]":
+        try:
+            loaded = json.loads(raw_slots)
+            if isinstance(loaded, list):
+                for item in loaded:
+                    if isinstance(item, dict):
+                        e = str(item.get("email") or "").strip()
+                        en = True if item.get("enabled") is None else bool(item.get("enabled"))
+                        parsed_in.append({"email": e, "enabled": en})
+        except Exception:
+            pass
+
+    if not parsed_in and legacy_csv:
+        for part in str(legacy_csv).replace(";", ",").replace("\n", ",").split(","):
+            p = part.strip()
+            if p:
+                parsed_in.append({"email": p, "enabled": True})
+
+    # Determine Slot 1 enabled state (preserve if login email was explicitly toggled in parsed_in)
+    slot1_enabled = True
+    if primary_low:
+        for idx, item in enumerate(parsed_in):
+            if item["email"].lower() == primary_low:
+                slot1_enabled = bool(item["enabled"])
+                break
+            if idx == 0 and item.get("email", "") == "":
+                slot1_enabled = bool(item["enabled"])
+
+    result = []
+    seen = set()
+    if primary:
+        result.append({"email": primary, "enabled": slot1_enabled, "locked": True})
+        seen.add(primary_low)
+
+    for item in parsed_in:
+        e = (item.get("email") or "").strip()
+        if not e:
+            continue
+        low = e.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        result.append({"email": e, "enabled": bool(item.get("enabled", True)), "locked": False})
+        if len(result) >= 5:
+            break
+
+    return result
+
+
+def active_emails_from_slots(slots: list[dict]) -> str:
+    return ", ".join(s["email"] for s in slots if s.get("enabled") and (s.get("email") or "").strip())
+
+
 def serialize_settings(cfg: AppSettings, user: Optional[User] = None) -> dict:
     active_block = cfg.active_filter_block if cfg.active_filter_block in ("it", "non_it") else "it"
     it_opts = _parse_json_list(cfg.it_selected_options, ["it_all_jobs"])
@@ -666,6 +828,12 @@ def serialize_settings(cfg: AppSettings, user: Optional[User] = None) -> dict:
     preset_key, auto_enabled_clean, interval_secs_clean = _resolve_preset_from_settings(
         bool(cfg.auto_search_enabled), cfg.scan_interval_seconds
     )
+    email_slots = normalize_email_slots(
+        getattr(cfg, "recipient_email_slots", None),
+        cfg.recipient_emails or "",
+        getattr(user, "email", None) if user is not None else "",
+    )
+    active_recipient_csv = active_emails_from_slots(email_slots)
 
     return {
         "telegram_bot_token": cfg.telegram_bot_token or "",
@@ -681,7 +849,8 @@ def serialize_settings(cfg: AppSettings, user: Optional[User] = None) -> dict:
         "email_enabled": bool(cfg.email_enabled),
         "smtp_email": cfg.smtp_email or "",
         "smtp_app_password": cfg.smtp_app_password or "",
-        "recipient_emails": cfg.recipient_emails or "",
+        "recipient_emails": active_recipient_csv,
+        "recipient_email_slots": email_slots,
         "ai_enabled": bool(cfg.ai_enabled),
         "ai_provider": cfg.ai_provider or "groq",
         "ai_api_key": cfg.ai_api_key or "",
@@ -906,6 +1075,53 @@ def _finalize_otp_delivery(
             flush=True,
         )
     return "Email" if sent_via_email else "Email (Email provider not configured)"
+
+
+def send_system_email(
+    db: Session,
+    recipient_email: str,
+    subject: str,
+    html_body: str,
+    sender_name: str = "JobHunter AI",
+) -> tuple[bool, str]:
+    """
+    Shared transactional system email sender.
+    Uses Brevo HTTPS API when configured, otherwise falls back to Admin DB SMTP credentials
+    (matching send_system_otp_email behavior). Returns (sent_ok, provider_label).
+    """
+    brevo_ready = is_brevo_configured()
+    smtp_email, smtp_pass = _resolve_system_email_fallback_creds(db)
+    provider = "Brevo" if brevo_ready else ("Admin SMTP" if (smtp_email and smtp_pass) else "Unconfigured")
+
+    if not brevo_ready and not (smtp_email and smtp_pass):
+        print(
+            f"[SYSTEM EMAIL WARNING] Email provider not configured for '{subject}' -> {recipient_email}. "
+            f"Set BREVO_API_KEY & BREVO_SENDER_EMAIL or configure Admin SMTP in Settings.",
+            flush=True,
+        )
+        return False, provider
+
+    try:
+        sent_ok = send_email_alert(
+            smtp_email=smtp_email,
+            app_password=smtp_pass,
+            recipients_str=recipient_email,
+            subject=subject,
+            sender_name=sender_name,
+            html_body=html_body,
+        )
+        if not sent_ok:
+            print(
+                f"[SYSTEM EMAIL ERROR] Delivery returned False via {provider} for '{subject}' -> {recipient_email}.",
+                flush=True,
+            )
+        return bool(sent_ok), provider
+    except Exception as mail_err:
+        print(
+            f"[SYSTEM EMAIL ERROR] Exception via {provider} for '{subject}' -> {recipient_email}: {type(mail_err).__name__}: {mail_err}",
+            flush=True,
+        )
+        return False, provider
 
 
 def send_system_otp_email(
@@ -1155,8 +1371,11 @@ def submit_access_request(payload: AccessRequestIn, db: Session = Depends(get_db
     }
 
 
+REGISTER_VERIFY_TOKEN_STORE: dict[str, dict] = {}
+
+
 @app.post("/auth/register", response_model=TokenOut)
-def register_user(payload: UserRegister, db: Session = Depends(get_db)):
+def register_user(payload: UserRegister, request: Request, db: Session = Depends(get_db)):
     if db.query(User).filter(User.role != "admin").count() >= MAX_USERS:
         raise HTTPException(
             status_code=403,
@@ -1172,28 +1391,157 @@ def register_user(payload: UserRegister, db: Session = Depends(get_db)):
     if existing:
         raise HTTPException(status_code=400, detail="An account with this email already exists.")
 
-    otp_code = _generate_otp_code()
-    REGISTER_OTP_STORE[email_clean] = {
+    jti = secrets.token_urlsafe(24)
+    verify_token = create_access_token(
+        data={"purpose": "verify_register", "email": email_clean, "jti": jti},
+        expires_delta=timedelta(minutes=30),
+    )
+    REGISTER_VERIFY_TOKEN_STORE[jti] = {
         "full_name": payload.full_name.strip(),
         "email": email_clean,
         "hashed_password": hash_password(payload.password),
-        "otp": otp_code,
-        "attempts": 0,
-        "expires_at": datetime.utcnow() + timedelta(minutes=5),
+        "expires_at": datetime.utcnow() + timedelta(minutes=30),
     }
 
-    channel = send_system_otp_email(
+    env_public_base = (os.getenv("PUBLIC_BACKEND_URL") or "").strip().rstrip("/")
+    if env_public_base:
+        public_base = env_public_base
+    else:
+        inferred = str(request.base_url).strip().rstrip("/") if request and getattr(request, "base_url", None) else ""
+        public_base = inferred or "http://localhost:8000"
+        print(
+            f"[VERIFY EMAIL WARNING] PUBLIC_BACKEND_URL is not set; using '{public_base}' for verification link. "
+            f"Set PUBLIC_BACKEND_URL in .env for live/mobile deployments.",
+            flush=True,
+        )
+    verify_url = f"{public_base}/auth/verify-email?token={verify_token}"
+
+    html_body = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 16px; background: #ffffff;">
+      <h2 style="color: #0f172a; margin-top: 0;">Verify Your JobHunter AI Account</h2>
+      <p style="color: #334155; font-size: 15px; line-height: 1.6;">
+        Hello <strong>{payload.full_name.strip()}</strong>,<br/>
+        Click the button below to verify your email address and activate your JobHunter AI account. This link expires in 30 minutes.
+      </p>
+      <div style="margin: 26px 0; text-align: center;">
+        <a href="{verify_url}" style="display: inline-block; padding: 13px 28px; background: #4f46e5; color: #ffffff; text-decoration: none; font-weight: 700; border-radius: 10px; font-size: 15px;">
+          Verify My Account
+        </a>
+      </div>
+      <p style="color: #64748b; font-size: 12px; word-break: break-all;">
+        If the button doesn't work, copy and open this link:<br/>
+        <a href="{verify_url}" style="color: #4f46e5;">{verify_url}</a>
+      </p>
+    </div>
+    """
+
+    sent_ok, provider = send_system_email(
         db=db,
         recipient_email=email_clean,
-        otp_code=otp_code,
-        purpose_title="Verify Your Email Address",
-        purpose_desc=f"Hello <strong>{payload.full_name.strip()}</strong>, enter this 6-digit verification code to complete your JobHunter AI registration:"
+        subject="JobHunter AI — Verify Your Account",
+        sender_name="JobHunter AI",
+        html_body=html_body,
     )
 
+    if not sent_ok:
+        if _should_log_otps():
+            print(f"\n[VERIFY EMAIL LINK] {email_clean} -> {verify_url}\n", flush=True)
+            return TokenOut(
+                requires_2fa=False,
+                delivery_channels=f"Server Log Fallback ({provider} failed)",
+                message=f"Email delivery via {provider} failed — verification link was logged to the server console (dev fallback).",
+            )
+        REGISTER_VERIFY_TOKEN_STORE.pop(jti, None)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not deliver verification email via {provider}. Please try again shortly or contact support.",
+        )
+
     return TokenOut(
-        requires_2fa=True,
-        delivery_channels=channel,
-        message=f"Verification code sent to {email_clean} via {channel}."
+        requires_2fa=False,
+        delivery_channels=f"Email ({provider})",
+        message=f"Verification link sent to {email_clean}. Click the 'Verify My Account' button in your email to activate your account, then sign in.",
+    )
+
+
+@app.get("/auth/verify-email", response_class=HTMLResponse)
+def verify_email_link(token: str, db: Session = Depends(get_db)):
+    def _render_html(title: str, body: str, success: bool = True) -> HTMLResponse:
+        accent = "#10b981" if success else "#ef4444"
+        frontend_url = next((o for o in _parsed_allowed_origins if "localhost" not in o and "127.0.0.1" not in o), "")
+        cta_html = (
+            f'<div style="margin-top:22px;"><a href="{frontend_url}" style="display:inline-block;padding:12px 24px;background:#4f46e5;color:#fff;text-decoration:none;border-radius:10px;font-weight:700;">Open JobHunter AI</a></div>'
+            if (success and frontend_url)
+            else ""
+        )
+        return HTMLResponse(
+            content=f"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} — JobHunter AI</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#e0f2fe,#ecfdf5);font-family:system-ui,-apple-system,sans-serif;padding:20px;">
+  <div style="max-width:460px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:20px;padding:32px;text-align:center;box-shadow:0 12px 32px rgba(15,23,42,0.08);">
+    <div style="width:52px;height:52px;margin:0 auto 14px;border-radius:50%;background:{accent}20;color:{accent};display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:900;">{'✓' if success else '!'}</div>
+    <h2 style="margin:0 0 10px;color:#0f172a;font-size:22px;">{title}</h2>
+    <p style="margin:0;color:#475569;font-size:15px;line-height:1.6;">{body}</p>
+    {cta_html}
+  </div>
+</body></html>""",
+            status_code=200 if success else 400,
+        )
+
+    decoded = decode_access_token(token)
+    if not decoded or decoded.get("purpose") != "verify_register":
+        return _render_html("Invalid or Expired Link", "This verification link is invalid or has expired. Please register again.", success=False)
+
+    jti = decoded.get("jti") or ""
+    record = REGISTER_VERIFY_TOKEN_STORE.pop(jti, None)
+    if not record:
+        return _render_html("Link Already Used or Expired", "This verification link has already been used or expired. Try signing in or registering again.", success=False)
+
+    if datetime.utcnow() > record["expires_at"]:
+        return _render_html("Verification Link Expired", "This verification link expired after 30 minutes. Please register again.", success=False)
+
+    email_clean = record["email"]
+    if db.query(User).filter(User.email == email_clean).first():
+        return _render_html("Already Verified", "Your account is already verified. You can sign in to JobHunter AI on Web or Mobile.", success=True)
+
+    if db.query(User).filter(User.role != "admin").count() >= MAX_USERS:
+        return _render_html("Registration Limit Reached", "Unable to create account — the registration limit of 30 users has already been reached.", success=False)
+
+    new_user = User(
+        full_name=record["full_name"],
+        email=email_clean,
+        hashed_password=record["hashed_password"],
+        role="user",
+        is_active=True,
+        two_fa_enabled=False,
+        onboarding_completed=False,
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    get_user_settings(db, new_user.id)
+
+    # Send post-verify welcome / confirmation email using shared Brevo + Admin DB SMTP fallback
+    welcome_ok, welcome_prov = send_system_email(
+        db=db,
+        recipient_email=email_clean,
+        subject="JobHunter AI — Account Created",
+        sender_name="JobHunter AI",
+        html_body=(
+            f"<div style='font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:14px;'>"
+            f"<h2 style='color:#0f172a;margin-top:0;'>Welcome to JobHunter AI, {new_user.full_name}!</h2>"
+            f"<p style='color:#334155;font-size:15px;'>Your account is successfully created.</p>"
+            f"<p style='color:#64748b;font-size:13px;'>You can now sign in on the Web or Mobile app to upload your CV, set up WhatsApp AI alerts, and start finding matched jobs.</p>"
+            f"</div>"
+        ),
+    )
+    if not welcome_ok:
+        print(f"[WELCOME EMAIL WARNING] Confirmation email failed via {welcome_prov} for {email_clean}.", flush=True)
+
+    return _render_html(
+        "Account Verified!",
+        "Your account is successfully created. You can now close this page and sign in to JobHunter AI on Web or Mobile.",
+        success=True,
     )
 
 
@@ -1624,7 +1972,11 @@ def reset_password(payload: ResetPasswordConfirm, db: Session = Depends(get_db))
 
 
 @app.get("/auth/me", response_model=UserOut)
-def get_me(current_user: User = Depends(get_current_user)):
+def get_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if bool(current_user.onboarding_completed) and int(getattr(current_user, "onboarding_version", 0) or 0) < CURRENT_ONBOARDING_VERSION:
+        current_user.onboarding_completed = False
+        db.commit()
+        db.refresh(current_user)
     return current_user
 
 
@@ -1634,12 +1986,14 @@ def complete_onboarding(
     db: Session = Depends(get_db),
 ):
     current_user.onboarding_completed = True
+    current_user.onboarding_version = CURRENT_ONBOARDING_VERSION
     current_user.onboarding_completed_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(current_user)
     return {
         "status": "ok",
         "onboarding_completed": True,
+        "onboarding_version": CURRENT_ONBOARDING_VERSION,
     }
 
 
@@ -2331,6 +2685,7 @@ async def upload_cv(
     current_user.profile_updated_at = now_cv_utc
     db.commit()
     db.refresh(cv_obj)
+    bump_user_sync_revision(current_user.id)
     return cv_obj
 
 
@@ -2364,14 +2719,47 @@ async def reanalyze_cv(
     return cv
 
 
+@app.post("/cvs/{cv_id}/ats-check")
+async def ats_check_cv(
+    cv_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cv = db.query(CVProfile).filter(CVProfile.id == cv_id, CVProfile.user_id == current_user.id).first()
+    if not cv:
+        raise HTTPException(status_code=404, detail="CV not found.")
+    user_cfg = get_user_settings(db, current_user.id)
+    admin_cfg, _ = get_primary_admin_groq_config(db, get_user_settings)
+    return await run_ats_check(cv=cv, user_cfg=user_cfg, admin_cfg=admin_cfg)
+
+
+def delete_cv_and_file(db: Session, user: User, cv: CVProfile) -> int:
+    """Delete CVProfile DB row and remove matching physical file(s) under UPLOAD_DIR if present."""
+    cv_filename = os.path.basename(cv.filename or "")
+    prefix = f"user_{user.id}_"
+    if cv_filename and os.path.isdir(UPLOAD_DIR):
+        try:
+            for fname in os.listdir(UPLOAD_DIR):
+                if fname.startswith(prefix) and fname.endswith(f"_{cv_filename}"):
+                    fpath = os.path.join(UPLOAD_DIR, fname)
+                    if os.path.isfile(fpath):
+                        os.remove(fpath)
+        except Exception as cleanup_err:
+            print(f"[CV CLEANUP WARNING] Could not delete physical file for cv_id={cv.id}: {cleanup_err}")
+
+    db.delete(cv)
+    user.profile_updated_at = datetime.now(timezone.utc)
+    db.commit()
+    bump_user_sync_revision(user.id)
+    return db.query(CVProfile).filter(CVProfile.user_id == user.id).count()
+
+
 @app.delete("/cvs/{cv_id}")
 def delete_cv(cv_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     cv = db.query(CVProfile).filter(CVProfile.id == cv_id, CVProfile.user_id == current_user.id).first()
     if not cv:
         raise HTTPException(status_code=404, detail="CV not found.")
-    db.delete(cv)
-    current_user.profile_updated_at = datetime.now(timezone.utc)
-    db.commit()
+    delete_cv_and_file(db, current_user, cv)
     return {"deleted": True}
 
 
@@ -2381,37 +2769,71 @@ def read_settings(current_user: User = Depends(get_current_user), db: Session = 
     return serialize_settings(cfg, current_user)
 
 
-@app.put("/settings", response_model=SettingsOut)
-def save_settings(
-    payload: SettingsUpdate,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    if not (
-        payload.enable_jsearch
-        or payload.enable_linkedin_public
-        or payload.enable_ai_web_search
-        or payload.enable_llm_web_search
-        or payload.enable_jobspy_public
-        or payload.enable_global_apis
-    ):
+def apply_user_settings_update(
+    db: Session,
+    current_user: User,
+    updates: dict,
+    is_partial: bool = True,
+) -> AppSettings:
+    """
+    Shared internal settings updater used by both PUT /settings and the WhatsApp AI Agent.
+    Merges partial updates onto the user's current AppSettings, enforces all validation rules,
+    keeps IT/Non-IT & legacy flags synchronized, and updates User.profile_updated_at on changes.
+    """
+    cfg = get_user_settings(db, current_user.id)
+    data = dict(updates or {})
+
+    # Resolve effective source toggles (merging partial updates with current DB state)
+    eff_jsearch = bool(data["enable_jsearch"]) if "enable_jsearch" in data and data["enable_jsearch"] is not None else bool(cfg.enable_jsearch)
+    eff_linkedin = bool(data["enable_linkedin_public"]) if "enable_linkedin_public" in data and data["enable_linkedin_public"] is not None else bool(cfg.enable_linkedin_public)
+    eff_ai_web = bool(data["enable_ai_web_search"]) if "enable_ai_web_search" in data and data["enable_ai_web_search"] is not None else bool(getattr(cfg, "enable_ai_web_search", False))
+    eff_llm_web = bool(data["enable_llm_web_search"]) if "enable_llm_web_search" in data and data["enable_llm_web_search"] is not None else bool(getattr(cfg, "enable_llm_web_search", False))
+    eff_jobspy = bool(data["enable_jobspy_public"]) if "enable_jobspy_public" in data and data["enable_jobspy_public"] is not None else bool(getattr(cfg, "enable_jobspy_public", True))
+    eff_global = bool(data["enable_global_apis"]) if "enable_global_apis" in data and data["enable_global_apis"] is not None else bool(getattr(cfg, "enable_global_apis", False))
+
+    if not (eff_jsearch or eff_linkedin or eff_ai_web or eff_llm_web or eff_jobspy or eff_global):
         raise HTTPException(status_code=400, detail="Validation Error: At least one active job source must be enabled.")
 
-    active_block = payload.active_filter_block if payload.active_filter_block in ("it", "non_it") else "it"
+    raw_block = data.get("active_filter_block")
+    if raw_block in ("it", "non_it"):
+        active_block = raw_block
+    elif is_partial:
+        active_block = cfg.active_filter_block if cfg.active_filter_block in ("it", "non_it") else "it"
+    else:
+        active_block = "it"
 
     if active_block == "it":
         valid_it_keys = ("it_all_jobs", "it_internships_freshers", "it_global_remote")
-        it_opts = [x for x in (payload.it_selected_options or []) if x in valid_it_keys][:1]
+        raw_it_opts = (
+            data.get("it_selected_options")
+            if "it_selected_options" in data and data.get("it_selected_options") is not None
+            else _parse_json_list(cfg.it_selected_options, ["it_all_jobs"])
+        )
+        it_opts = [x for x in (raw_it_opts or []) if x in valid_it_keys][:1]
         if not it_opts:
             raise HTTPException(status_code=400, detail="Validation Error: Select 1 active IT option.")
     else:
-        non_it_lvls = [x for x in (payload.non_it_role_levels or []) if x][:2]
+        raw_non_it_lvls = (
+            data.get("non_it_role_levels")
+            if "non_it_role_levels" in data and data.get("non_it_role_levels") is not None
+            else _parse_json_list(cfg.non_it_role_levels, ["regular", "freshers_internships"])
+        )
+        non_it_lvls = [x for x in (raw_non_it_lvls or []) if x][:2]
         if not non_it_lvls:
             raise HTTPException(status_code=400, detail="Validation Error: Select 1 to 2 Non-IT role levels.")
-        if (payload.non_it_selected_field or "") == "Other" and not (payload.non_it_custom_field or "").strip():
+        eff_sel_field = (
+            data.get("non_it_selected_field")
+            if "non_it_selected_field" in data and data.get("non_it_selected_field") is not None
+            else (cfg.non_it_selected_field or "")
+        )
+        eff_custom_field = (
+            data.get("non_it_custom_field")
+            if "non_it_custom_field" in data and data.get("non_it_custom_field") is not None
+            else (cfg.non_it_custom_field or "")
+        )
+        if eff_sel_field == "Other" and not str(eff_custom_field).strip():
             raise HTTPException(status_code=400, detail="Validation Error: Enter your custom field name when 'Other' is selected.")
 
-    cfg = get_user_settings(db, current_user.id)
     prev_search_snapshot = (
         cfg.active_filter_block,
         cfg.it_selected_options,
@@ -2427,18 +2849,12 @@ def save_settings(
         bool(getattr(cfg, "enable_jobspy_public", False)),
         bool(getattr(cfg, "enable_global_apis", False)),
     )
-    data = payload.model_dump(exclude_unset=True)
     prev_auto_enabled = bool(cfg.auto_search_enabled)
     prev_scan_interval = int(cfg.scan_interval_seconds or 0)
     prev_next_dt = _parse_iso_utc(cfg.next_run_at)
 
     # Strict Auto-Scan Schedule preset validation: only off, 5h (18000s), 8h (28800s), 12h (43200s), 1d (86400s)
     preset_raw = data.pop("auto_scan_preset", None)
-    timer_fields_provided = (
-        preset_raw is not None
-        or "scan_interval_seconds" in data
-        or "auto_search_enabled" in data
-    )
     if preset_raw is not None:
         preset_clean = str(preset_raw).strip().lower()
         if preset_clean not in ALLOWED_AUTO_SCAN_PRESETS:
@@ -2489,22 +2905,32 @@ def save_settings(
         if key == "whatsapp_alerts_enabled" and val is not None:
             current_user.whatsapp_alerts_enabled = bool(val)
             continue
+        if key == "recipient_email_slots" and val is not None:
+            normalized_slots = normalize_email_slots(val, None, current_user.email)
+            cfg.recipient_email_slots = json.dumps(normalized_slots)
+            cfg.recipient_emails = active_emails_from_slots(normalized_slots)
+            continue
         if key == "recipient_emails" and val is not None:
+            if "recipient_email_slots" in data and data["recipient_email_slots"] is not None:
+                continue
+            existing_slots = normalize_email_slots(
+                getattr(cfg, "recipient_email_slots", None),
+                cfg.recipient_emails or "",
+                current_user.email,
+            )
+            slot1_enabled = existing_slots[0]["enabled"] if existing_slots else True
             raw_parts = [
                 p.strip()
                 for p in str(val).replace(";", ",").replace("\n", ",").split(",")
                 if p.strip()
             ]
-            deduped = []
-            seen_emails = set()
-            for item in raw_parts:
-                lower = item.lower()
-                if lower not in seen_emails:
-                    seen_emails.add(lower)
-                    deduped.append(item)
-                if len(deduped) >= 5:
-                    break
-            setattr(cfg, key, ", ".join(deduped))
+            merged_in = [{"email": current_user.email, "enabled": slot1_enabled}]
+            for p in raw_parts:
+                if p.lower() != (current_user.email or "").lower():
+                    merged_in.append({"email": p, "enabled": True})
+            normalized_slots = normalize_email_slots(merged_in, None, current_user.email)
+            cfg.recipient_email_slots = json.dumps(normalized_slots)
+            cfg.recipient_emails = active_emails_from_slots(normalized_slots)
             continue
         if key == "scan_interval_seconds" and val is not None:
             setattr(cfg, key, int(val))
@@ -2516,7 +2942,7 @@ def save_settings(
             setattr(cfg, key, json.dumps(cleaned_it))
         elif key == "non_it_role_levels" and val is not None:
             setattr(cfg, key, json.dumps(list(val)[:2]))
-        elif val is not None:
+        elif val is not None and hasattr(cfg, key):
             setattr(cfg, key, val)
 
     # Always ensure next_run_at is a valid UTC ISO timestamp when auto-scan is enabled,
@@ -2532,7 +2958,7 @@ def save_settings(
         if just_turned_on or interval_changed or missing_or_expired:
             cfg.next_run_at = _compute_next_scan_at_iso(final_interval_secs)
 
-    # Source 3 (Search API + Groq) requires either its dedicated Serper/Tavily key or backend env key.
+    # Source 2 (Search API + Groq) requires either its dedicated Serper/Tavily key or backend env key.
     has_s3_search_key = bool(
         (getattr(cfg, "ai_web_search_api_key", "") or "").strip()
         or (os.getenv("TAVILY_API_KEY") or "").strip()
@@ -2544,8 +2970,7 @@ def save_settings(
             detail="Validation Error: Enter your Tavily or Serper Search API key to enable Source 2 (Search API + Groq).",
         )
 
-    # Lock Source 4 (Web Search + LLM) unless ANY of the 5 LLMs is enabled;
-    # Source 5 (Global Remote API) stays locked when unchecked.
+    # Lock Source 3 (Web Search + LLM) unless ANY of the 5 LLMs is enabled;
     any_llm_ready = bool(cfg.ai_enabled) and (
         (cfg.ai_provider or "").strip().lower() == "ollama"
         or bool((cfg.ai_api_key or "").strip())
@@ -2603,6 +3028,18 @@ def save_settings(
     db.commit()
     db.refresh(cfg)
     db.refresh(current_user)
+    bump_user_sync_revision(current_user.id)
+    return cfg
+
+
+@app.put("/settings", response_model=SettingsOut)
+def save_settings(
+    payload: SettingsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    data = payload.model_dump(exclude_unset=True)
+    cfg = apply_user_settings_update(db=db, current_user=current_user, updates=data, is_partial=False)
     return serialize_settings(cfg, current_user)
 
 
@@ -2689,12 +3126,227 @@ async def jsearch_connection_test(
         return {"ok": False, "quota_exceeded": False, "error": f"{type(e).__name__}: {e}"}
 
 
+@app.get("/api/sync/revision")
+def read_user_sync_revision(current_user: User = Depends(get_current_user)):
+    """Strictly user-scoped sync revision for silent live Web/Mobile UI refresh."""
+    return {
+        "user_id": current_user.id,
+        "sync_revision": get_user_sync_revision(current_user.id),
+    }
+
+
 @app.get("/api/whatsapp/availability")
 async def whatsapp_availability(
     force: bool = False,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    return await check_whatsapp_availability(force_refresh=force)
+    avail = await check_whatsapp_availability(force_refresh=force)
+    is_avail = bool(avail.get("available"))
+    prev_seen = bool(getattr(current_user, "wa_last_seen_available", True))
+    changed = False
+    if not is_avail and prev_seen:
+        current_user.wa_last_seen_available = False
+        changed = True
+    elif is_avail and not prev_seen:
+        current_user.wa_last_seen_available = True
+        current_user.wa_back_online_notice_pending = True
+        changed = True
+    if changed:
+        db.commit()
+        db.refresh(current_user)
+    return {
+        **avail,
+        "back_online_notice": bool(getattr(current_user, "wa_back_online_notice_pending", False)),
+    }
+
+
+@app.post("/api/whatsapp/ack-back-online")
+def ack_whatsapp_back_online(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    current_user.wa_back_online_notice_pending = False
+    db.commit()
+    return {"ok": True}
+
+
+def _verify_whatsapp_gateway_key(x_api_key: Optional[str]) -> None:
+    expected = (os.getenv("WHATSAPP_SERVICE_API_KEY") or "").strip()
+    provided = (x_api_key or "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="WHATSAPP_SERVICE_API_KEY is not configured on backend.")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid x-api-key.")
+
+
+class WhatsAppWebhookIn(BaseModel):
+    phone_number: str
+    message_text: str
+
+
+async def _run_scan_for_whatsapp_user(db: Session, user: User) -> dict:
+    cfg = get_user_settings(db, user.id)
+    if not (
+        cfg.enable_jsearch
+        or cfg.enable_linkedin_public
+        or getattr(cfg, "enable_ai_web_search", False)
+        or getattr(cfg, "enable_llm_web_search", False)
+        or getattr(cfg, "enable_jobspy_public", False)
+        or getattr(cfg, "enable_global_apis", False)
+    ):
+        raise HTTPException(status_code=400, detail="Enable at least one active job source before scanning.")
+
+    now_utc = datetime.now(timezone.utc)
+    prev_scan_utc = _as_utc(getattr(user, "last_scan_at", None))
+    prof_upd_utc = _as_utc(getattr(user, "profile_updated_at", None))
+    older_than_18h = prev_scan_utc is None or (now_utc - prev_scan_utc).total_seconds() >= 18 * 3600
+    profile_changed = prof_upd_utc is not None and (prev_scan_utc is None or prof_upd_utc > prev_scan_utc)
+    effective_force_refresh = older_than_18h or profile_changed
+
+    user.last_scan_at = now_utc
+    db.commit()
+    ACTIVE_SCAN_USER_IDS.add(user.id)
+    tok_uid = _CURRENT_SCAN_USER_ID.set(user.id)
+    tok_skip = _WHATSAPP_QUOTA_SKIPPED.set(False)
+    try:
+        result = await run_agent_for_user(db, user.id, force_refresh=effective_force_refresh)
+        done_utc = datetime.now(timezone.utc)
+        cfg.last_run_at = done_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+        if bool(cfg.auto_search_enabled) and int(cfg.scan_interval_seconds or 0) > 0:
+            cfg.next_run_at = _compute_next_scan_at_iso(int(cfg.scan_interval_seconds), done_utc)
+        user.last_scan_at = done_utc
+        user.last_active_at = done_utc
+        db.commit()
+        db.refresh(user)
+        record_scan_job_snapshot(db, user.id)
+        bump_user_sync_revision(user.id)
+        return result if isinstance(result, dict) else {}
+    finally:
+        _CURRENT_SCAN_USER_ID.reset(tok_uid)
+        _WHATSAPP_QUOTA_SKIPPED.reset(tok_skip)
+        ACTIVE_SCAN_USER_IDS.discard(user.id)
+
+
+@app.post("/api/whatsapp/webhook")
+async def whatsapp_incoming_webhook(
+    payload: WhatsAppWebhookIn,
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    db: Session = Depends(get_db),
+):
+    _verify_whatsapp_gateway_key(x_api_key)
+    return await handle_whatsapp_message(
+        db=db,
+        phone_number=payload.phone_number,
+        message_text=payload.message_text,
+        get_user_settings_fn=get_user_settings,
+        apply_settings_fn=apply_user_settings_update,
+        get_whatsapp_quota_fn=get_whatsapp_quota,
+        run_scan_fn=_run_scan_for_whatsapp_user,
+        delete_cv_fn=delete_cv_and_file,
+    )
+
+
+@app.post("/api/whatsapp/cv-upload")
+async def whatsapp_cv_upload(
+    phone_number: str = Form(...),
+    caption: str = Form(""),
+    file: UploadFile = File(...),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    db: Session = Depends(get_db),
+):
+    _verify_whatsapp_gateway_key(x_api_key)
+    user = find_active_user_by_whatsapp(db, phone_number)
+    if not user or not bool(user.whatsapp_alerts_enabled):
+        return {"ok": True, "ignored": True, "reply_text": None}
+
+    orig_filename = os.path.basename(file.filename or "resume.pdf")
+    ext = os.path.splitext(orig_filename)[1].lower()
+    if ext not in (".pdf", ".docx"):
+        return {
+            "ok": True,
+            "ignored": False,
+            "reply_text": "❌ Only PDF and DOCX CV files are supported. Please send a `.pdf` or `.docx` file.",
+        }
+
+    file_bytes = await file.read()
+    if not file_bytes or len(file_bytes) > 5 * 1024 * 1024:
+        return {
+            "ok": True,
+            "ignored": False,
+            "reply_text": "❌ CV file must be non-empty and under 5 MB.",
+        }
+
+    safe_filename = f"user_{user.id}_{int(datetime.utcnow().timestamp())}_{orig_filename}"
+    file_path = os.path.join(UPLOAD_DIR, safe_filename)
+    with open(file_path, "wb") as out_f:
+        out_f.write(file_bytes)
+
+    raw_text = extract_text_from_file(file_path)
+    user_cfg = get_user_settings(db, user.id)
+    admin_cfg, admin_groq_ready = get_primary_admin_groq_config(db, get_user_settings)
+
+    # Prefer user's LLM if enabled, else Admin's Groq if enabled
+    use_ai = bool(user_cfg.ai_enabled and ((user_cfg.ai_provider or "").lower() == "ollama" or (user_cfg.ai_api_key or "").strip()))
+    ai_prov = user_cfg.ai_provider or "groq"
+    ai_key = user_cfg.ai_api_key or ""
+    ai_mod = user_cfg.ai_model or "auto"
+    if not use_ai and admin_groq_ready and admin_cfg:
+        use_ai = True
+        ai_prov = "groq"
+        ai_key = admin_cfg.ai_api_key or ""
+        ai_mod = admin_cfg.ai_model or "auto"
+
+    cv_name = os.path.splitext(orig_filename)[0][:120] or "WhatsApp CV"
+    target_role = (caption or "").strip()[:140] or (
+        "IT / Software Engineering"
+        if (user_cfg.active_filter_block or "it") == "it"
+        else (user_cfg.non_it_effective_field or "General")
+    )
+
+    analysis = await analyze_cv_with_ai(
+        raw_text=raw_text,
+        target_role=target_role,
+        ai_enabled=use_ai,
+        ai_provider=ai_prov,
+        ai_api_key=ai_key,
+        ai_model=ai_mod,
+    )
+
+    cv_obj = CVProfile(
+        user_id=user.id,
+        name=cv_name,
+        target_role=target_role,
+        filename=orig_filename,
+        raw_text=raw_text,
+        extracted_skills=", ".join(analysis.get("skills", [])),
+        experience_level=analysis.get("experience_level", "Fresher / Entry-Level"),
+        ai_summary=analysis.get("summary", ""),
+        ai_search_queries=", ".join(analysis.get("search_queries", [])),
+    )
+    db.add(cv_obj)
+    now_cv_utc = datetime.now(timezone.utc)
+    user.last_active_at = now_cv_utc
+    user.profile_updated_at = now_cv_utc
+    db.commit()
+    db.refresh(cv_obj)
+    bump_user_sync_revision(user.id)
+
+    total_cvs = db.query(CVProfile).filter(CVProfile.user_id == user.id).count()
+    ats = await run_ats_check(cv=cv_obj, user_cfg=user_cfg, admin_cfg=admin_cfg if admin_groq_ready else None)
+    badge = "✅ ATS Pass" if ats["passed"] else "⚠️ Needs Work"
+    mode_lbl = "AI Enhanced" if ats["analysis_mode"] == "llm" else "Standard Fallback"
+    tips = ats.get("suggestions", [])[:2]
+    tips_txt = "\n".join(f"• {t}" for t in tips) if tips else "• Add quantified project outcomes to stand out."
+
+    reply_text = (
+        f"✅ CV Uploaded: *{orig_filename}* (Total CVs: {total_cvs})\n"
+        f"📊 Initial ATS Verdict: *{ats['ats_score']}/100 ({ats['grade']})* — {badge} ({mode_lbl})\n"
+        f"{ats.get('summary', '')}\n"
+        f"*Quick Tips:*\n{tips_txt}\n"
+        f"_Ask me for full extracted CV data anytime, or refine & re-upload your updated PDF/DOCX right here!_"
+    )
+    return {"ok": True, "ignored": False, "cv_id": cv_obj.id, "reply_text": reply_text}
 
 
 @app.post("/email/test")
@@ -2709,11 +3361,17 @@ async def email_test(current_user: User = Depends(get_current_user), db: Session
             "error": "Email provider is not configured. Set BREVO_API_KEY & BREVO_SENDER_EMAIL on the server or save your Gmail SMTP credentials.",
         }
 
-    recipients = (
-        (cfg.recipient_emails or "").strip() if cfg else ""
-    ) or (
-        (cfg.smtp_email or "").strip() if cfg else ""
-    ) or current_user.email
+    slots = normalize_email_slots(
+        getattr(cfg, "recipient_email_slots", None) if cfg else None,
+        (cfg.recipient_emails or "") if cfg else "",
+        current_user.email,
+    )
+    recipients = active_emails_from_slots(slots)
+    if not recipients:
+        return {
+            "sent": False,
+            "error": "No enabled recipient emails. Turn ON at least one email slot first.",
+        }
 
     html = (
         f"<h2>Success!</h2><p>Hello {current_user.full_name}, "
@@ -2818,6 +3476,8 @@ async def trigger_agent_now(
         current_user.last_active_at = done_utc
         db.commit()
         db.refresh(current_user)
+        record_scan_job_snapshot(db, current_user.id)
+        bump_user_sync_revision(current_user.id)
         wa_quota = get_whatsapp_quota(current_user)
         if isinstance(result, dict):
             result["whatsapp_quota"] = wa_quota

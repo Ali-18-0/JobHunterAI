@@ -28,12 +28,15 @@ import {
   fetchCVs,
   uploadCV,
   reanalyzeCV,
+  atsCheckCV,
   deleteCV,
   fetchSettings,
   updateSettings,
   testTelegram,
   testEmail,
   fetchWhatsAppAvailability,
+  ackWhatsAppBackOnline,
+  fetchSyncRevision,
   testAI,
   testJSearch,
   testGeminiGrounding,
@@ -867,6 +870,7 @@ export default function App() {
     reason: null,
     checked: false,
   });
+  const [waBackOnlineNotice, setWaBackOnlineNotice] = useState(false);
   const [profileAvatar, setProfileAvatar] = useState("");
   const [avatarUrlInput, setAvatarUrlInput] = useState("");
   const loadAllRef = useRef(null);
@@ -907,6 +911,8 @@ export default function App() {
     message: "",
   });
   const [reanalyzingId, setReanalyzingId] = useState(null);
+  const [atsCheckingId, setAtsCheckingId] = useState(null);
+  const [atsModalData, setAtsModalData] = useState(null);
 
   // --- Customizable Live Countdown Timer State (Default OFF until user explicitly enables) ---
   const [scanIntervalSec, setScanIntervalSec] = useState(0);
@@ -1081,6 +1087,14 @@ export default function App() {
       if (res.requires_2fa) {
         setOtpStep(true);
         setOtpMessage(res.message || "Enter the 6-digit verification code sent to your email.");
+        setAuthLoading(false);
+        return;
+      }
+
+      if (!res.access_token && res.message) {
+        setAuthSuccess(res.message);
+        setAuthView("user-login");
+        setAuthForm((prev) => ({ ...prev, password: "", confirm_password: "" }));
         setAuthLoading(false);
         return;
       }
@@ -1672,6 +1686,41 @@ export default function App() {
     };
   }, [user, activeTab]);
 
+  // Strictly user-scoped live UI sync: poll per-user sync_revision and silently refresh when changed (e.g., via WhatsApp)
+  const lastSyncRevRef = useRef({ userId: null, rev: null });
+  useEffect(() => {
+    if (!user?.id) {
+      lastSyncRevRef.current = { userId: null, rev: null };
+      return;
+    }
+    let active = true;
+    const uid = user.id;
+    const pollSync = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      fetchSyncRevision()
+        .then((res) => {
+          if (!active || !res || res.user_id !== uid) return;
+          const rev = Number(res.sync_revision ?? 0);
+          if (lastSyncRevRef.current.userId !== uid) {
+            lastSyncRevRef.current = { userId: uid, rev };
+            return;
+          }
+          if (rev > Number(lastSyncRevRef.current.rev ?? 0)) {
+            lastSyncRevRef.current = { userId: uid, rev };
+            loadAll();
+          }
+        })
+        .catch(() => {});
+    };
+
+    pollSync();
+    const id = setInterval(pollSync, 6000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [user?.id]);
+
   // Re-check WhatsApp gateway availability on Email & WhatsApp tab open + 45s background polling
   useEffect(() => {
     if (!user) return;
@@ -1685,6 +1734,9 @@ export default function App() {
               reason: res.reason || null,
               checked: true,
             });
+            if (res.back_online_notice) {
+              setWaBackOnlineNotice(true);
+            }
           }
         })
         .catch(() => {
@@ -2017,6 +2069,18 @@ export default function App() {
       showToast("error", err?.response?.data?.detail || "Failed to re-analyze CV.");
     } finally {
       setReanalyzingId(null);
+    }
+  };
+
+  const handleAtsCheckCV = async (cv) => {
+    setAtsCheckingId(cv.id);
+    try {
+      const report = await atsCheckCV(cv.id);
+      setAtsModalData(report);
+    } catch (err) {
+      showToast("error", err?.response?.data?.detail || "Failed to run ATS check on CV.");
+    } finally {
+      setAtsCheckingId(null);
     }
   };
 
@@ -4806,7 +4870,21 @@ export default function App() {
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto justify-end">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto justify-end">
+                        <button
+                          type="button"
+                          onClick={() => handleAtsCheckCV(cv)}
+                          disabled={atsCheckingId === cv.id}
+                          className="inline-flex items-center gap-1.5 text-xs font-extrabold bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 px-3 py-2 rounded-xl transition cursor-pointer"
+                          title="Run ATS-Proof compatibility & readability check on this CV"
+                        >
+                          <ShieldCheck
+                            size={14}
+                            className={atsCheckingId === cv.id ? "animate-pulse" : ""}
+                          />
+                          {atsCheckingId === cv.id ? "Checking ATS..." : "ATS Check"}
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => handleReanalyzeCV(cv.id)}
@@ -4900,16 +4978,16 @@ export default function App() {
                   "Enabling the LLM helps extract cleaner, more accurate jobs. If you use Groq here, the same API key is automatically shared with the job sources below."
                 ) : (
                   <>
-                    <strong>Groq API</strong> is the best option — get your free key from{" "}
+                    Must be enabled for best job search &amp; convenience - we suggest{" "}
                     <a
                       href="https://console.groq.com"
                       target="_blank"
                       rel="noreferrer"
                       className="underline font-bold text-emerald-300 hover:text-emerald-200"
                     >
-                      console.groq.com
-                    </a>
-                    . Uses your Groq key for matching and search.
+                      Groq
+                    </a>{" "}
+                    (free API).
                   </>
                 )}
               </div>
@@ -6193,7 +6271,19 @@ export default function App() {
 
               <RecipientEmailsInput
                 value={settings.recipient_emails || ""}
-                onChange={(val) => setSettings({ ...settings, recipient_emails: val })}
+                slots={settings.recipient_email_slots}
+                loginEmail={user?.email || ""}
+                onSlotsChange={(nextSlots) => {
+                  const activeCsv = nextSlots
+                    .filter((s) => s.enabled && (s.email || "").trim())
+                    .map((s) => s.email.trim())
+                    .join(", ");
+                  setSettings((prev) => ({
+                    ...prev,
+                    recipient_email_slots: nextSlots,
+                    recipient_emails: activeCsv,
+                  }));
+                }}
                 maxEmails={5}
               />
 
@@ -7678,6 +7768,218 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* One-Time WhatsApp Service Back-Online Notice */}
+      {waBackOnlineNotice && user && (
+        <div className="fixed bottom-5 right-5 z-50 max-w-md w-[calc(100%-2.5rem)] bg-white border border-emerald-300 shadow-2xl rounded-2xl p-4 flex items-start gap-3">
+          <div className="p-2 rounded-xl bg-emerald-100 text-emerald-700 shrink-0">
+            <MessageCircle size={18} />
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="text-xs sm:text-sm font-extrabold text-slate-900">
+              WhatsApp Service Is Available Again!
+            </p>
+            <p className="text-xs text-slate-600 mt-0.5">
+              You can now enable WhatsApp Alerts &amp; the WhatsApp AI Agent in Email &amp; WhatsApp Settings.
+            </p>
+            <div className="flex items-center gap-2 mt-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setWaBackOnlineNotice(false);
+                  ackWhatsAppBackOnline().catch(() => {});
+                  setActiveTab("email");
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-500 transition cursor-pointer"
+              >
+                Open Settings
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWaBackOnlineNotice(false);
+                  ackWhatsAppBackOnline().catch(() => {});
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ATS-Proof CV Checker Modal */}
+      {atsModalData && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          onClick={() => setAtsModalData(null)}
+        >
+          <div
+            className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full max-h-[88vh] overflow-y-auto p-5 sm:p-7 space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-lg sm:text-xl font-extrabold text-slate-900">
+                    ATS-Proof CV Report
+                  </h3>
+                  <span
+                    className={`text-[11px] font-extrabold uppercase px-2.5 py-0.5 rounded-full border ${
+                      atsModalData.analysis_mode === "llm"
+                        ? "bg-indigo-50 text-indigo-700 border-indigo-200"
+                        : "bg-slate-100 text-slate-700 border-slate-200"
+                    }`}
+                  >
+                    {atsModalData.analysis_mode === "llm" ? "AI Enhanced" : "Standard Fallback"}
+                  </span>
+                </div>
+                <p className="text-xs sm:text-sm text-slate-500 mt-0.5 truncate">
+                  {atsModalData.cv_name} ({atsModalData.filename})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAtsModalData(null)}
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+                aria-label="Close ATS report"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* Score Summary Card */}
+            <div
+              className={`p-4 sm:p-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                atsModalData.passed
+                  ? "bg-emerald-50/80 border-emerald-200"
+                  : "bg-amber-50/80 border-amber-200"
+              }`}
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-3xl sm:text-4xl font-black text-slate-900">
+                    {atsModalData.ats_score}
+                    <span className="text-base font-bold text-slate-500">/100</span>
+                  </span>
+                  <span className="text-sm font-extrabold px-2.5 py-0.5 rounded-lg bg-white border border-slate-200 text-slate-800">
+                    Grade {atsModalData.grade}
+                  </span>
+                  <span
+                    className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full ${
+                      atsModalData.passed
+                        ? "bg-emerald-600 text-white"
+                        : "bg-amber-500 text-white"
+                    }`}
+                  >
+                    {atsModalData.passed ? "ATS Pass" : "Needs Work"}
+                  </span>
+                </div>
+                <p className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+                  {atsModalData.summary}
+                </p>
+              </div>
+            </div>
+
+            {/* Category Breakdown */}
+            {atsModalData.categories && (
+              <div className="space-y-2.5">
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                  Category Breakdown
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {Object.entries(atsModalData.categories).map(([key, cat]) => {
+                    const pct = Math.min(100, Math.round(((cat.score || 0) / Math.max(1, cat.max || 1)) * 100));
+                    const barColor =
+                      cat.status === "strong"
+                        ? "bg-emerald-500"
+                        : cat.status === "fair"
+                        ? "bg-sky-500"
+                        : "bg-amber-500";
+                    return (
+                      <div
+                        key={key}
+                        className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                          <span>{cat.label}</span>
+                          <span>
+                            {cat.score}/{cat.max}
+                          </span>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${barColor}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* AI-Tone & Missing Keywords */}
+            {(atsModalData.ai_tone_note || (atsModalData.missing_role_keywords || []).length > 0) && (
+              <div className="p-3.5 rounded-xl bg-sky-50/70 border border-sky-200/80 space-y-2 text-xs sm:text-sm text-slate-700">
+                {atsModalData.ai_tone_note && (
+                  <p>
+                    <strong className="text-slate-900">AI-Tone Check:</strong> {atsModalData.ai_tone_note}
+                  </p>
+                )}
+                {(atsModalData.missing_role_keywords || []).length > 0 && (
+                  <div>
+                    <strong className="text-slate-900">Missing Role Keywords:</strong>{" "}
+                    <span className="text-sky-800 font-semibold">
+                      {atsModalData.missing_role_keywords.join(", ")}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Issues */}
+            {(atsModalData.issues || []).length > 0 && (
+              <div className="space-y-1.5">
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-rose-600">
+                  Issues Detected
+                </h4>
+                <ul className="space-y-1.5 text-xs sm:text-sm text-slate-700 list-disc pl-5">
+                  {atsModalData.issues.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Actionable Suggestions */}
+            {(atsModalData.suggestions || []).length > 0 && (
+              <div className="space-y-1.5">
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-emerald-700">
+                  Actionable Suggestions
+                </h4>
+                <ul className="space-y-1.5 text-xs sm:text-sm text-slate-700 list-disc pl-5">
+                  {atsModalData.suggestions.map((tip, idx) => (
+                    <li key={idx}>{tip}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="flex justify-end pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setAtsModalData(null)}
+                className="px-5 py-2.5 rounded-xl text-xs font-extrabold text-white bg-indigo-600 hover:bg-indigo-500 transition cursor-pointer"
+              >
+                Close Report
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
     </div>
   );
 }

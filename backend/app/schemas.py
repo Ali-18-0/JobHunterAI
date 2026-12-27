@@ -41,6 +41,7 @@ class UserOut(BaseModel):
     is_active: bool
     two_fa_enabled: bool = False
     onboarding_completed: bool = False
+    onboarding_version: int = 0
 
     class Config:
         from_attributes = True
@@ -112,6 +113,12 @@ class AdminUserOut(BaseModel):
 
 # --- Settings Schemas ---
 
+class EmailSlotItem(BaseModel):
+    email: str = ""
+    enabled: bool = True
+    locked: bool = False
+
+
 class SettingsUpdate(BaseModel):
     telegram_bot_token: Optional[str] = None
     telegram_chat_id: Optional[str] = None
@@ -121,6 +128,7 @@ class SettingsUpdate(BaseModel):
     smtp_email: Optional[str] = None
     smtp_app_password: Optional[str] = None
     recipient_emails: Optional[str] = None
+    recipient_email_slots: Optional[List[EmailSlotItem]] = None
     ai_enabled: Optional[bool] = None
     ai_provider: Optional[str] = None
     ai_api_key: Optional[str] = None
@@ -172,6 +180,7 @@ class SettingsOut(BaseModel):
     smtp_email: str
     smtp_app_password: str
     recipient_emails: str
+    recipient_email_slots: List[EmailSlotItem] = []
     ai_enabled: bool = False
     ai_provider: str = "gemini"
     ai_api_key: str = ""
