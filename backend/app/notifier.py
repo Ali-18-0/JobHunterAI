@@ -80,14 +80,7 @@ def _format_whatsapp_job_card(idx: int, job) -> str:
     title = (getattr(job, "title", "") or "Untitled Role").strip()
     company = (getattr(job, "company", "") or "Company").strip()
     raw_score = getattr(job, "match_score", None)
-    score_txt = f" • 🎯 {int(round(float(raw_score)))}%" if raw_score is not None and float(raw_score) > 0 else ""
     url = _clean_apply_url(getattr(job, "apply_url", None))
-
-    lines = [
-        "━━━━━━━━━━━━━━━━",
-        f"{_ordinal_badge(idx)} *{title}*",
-        f"• {company}{score_txt}",
-    ]
 
     loc = (getattr(job, "location", "") or "").strip()
     work_mode = (getattr(job, "work_mode", "") or "").strip()
@@ -98,8 +91,15 @@ def _format_whatsapp_job_card(idx: int, job) -> str:
     mode_bits = [b for b in (work_mode, job_type) if b and b.lower() not in ("unknown", "unspecified")]
     if mode_bits:
         loc_parts.append(f"({' • '.join(mode_bits)})" if loc else " • ".join(mode_bits))
-    if loc_parts:
-        lines.append(f"• 📍 {' '.join(loc_parts)}")
+    loc_text = " ".join(loc_parts) if loc_parts else "Location N/A"
+
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"{_ordinal_badge(idx)} *{title}*",
+        f"🏢 {company} | 📍 {loc_text}",
+    ]
+    if raw_score is not None and float(raw_score) > 0:
+        lines.append(f"📊 Match: *{int(round(float(raw_score)))}%*")
 
     summary = _clean_snippet(getattr(job, "description", None), max_len=140) or _clean_snippet(
         getattr(job, "match_reason", None), max_len=140
@@ -126,10 +126,10 @@ def build_whatsapp_digest_chunks(
     display_name = (recipient_name or "").strip() or "there"
     total = len(matched_jobs)
     plural = "job" if total == 1 else "jobs"
-    filter_line = f"\nFilter: {filter_label.strip()}" if (filter_label or "").strip() else ""
+    filter_line = f"\n→ Filter: {filter_label.strip()}" if (filter_label or "").strip() else ""
     header = (
-        f"Hi {display_name},\n"
-        f"*JobHunter AI — {total} New Matched {plural.title()}*{filter_line}"
+        f"🚀 *JobHunter Auto-Scan Digest*\n"
+        f"Hi {display_name} • *{total}* new matched {plural}{filter_line}"
     )
     footer = (
         "────────────────────\n"

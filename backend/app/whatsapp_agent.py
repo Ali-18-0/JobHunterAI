@@ -930,8 +930,13 @@ def _handle_job_recall(
     return _format_top_jobs(db, user, 5)
 
 
-WA_DIVIDER = "━━━━━━━━━━━━━━━━"
+WA_DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
 _NUM_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+IT_OPTION_LABELS = {
+    "it_all_jobs": "All IT/CS Jobs (Regular, Trainee & Internships)",
+    "it_internships_freshers": "IT Internships & Freshers Only",
+    "it_global_remote": "Global (Worldwide Remote)",
+}
 
 _QUESTION_ONLY_RE = re.compile(
     r"(?:\?\s*$|^(?:is|are|was|were|do|does|did|can|could|what|which|how|show|check|tell|kya|kia|batao|bata)\b)",
@@ -1131,16 +1136,57 @@ def _format_scoped_status(
             + footer
         )
     if sc == "filters":
-        block = "IT / CS" if (cfg.active_filter_block or "it") == "it" else f"Non-IT ({cfg.non_it_effective_field})"
-        city = cfg.it_city if (cfg.active_filter_block or "it") == "it" else cfg.non_it_city
-        return (
-            f"🎯 *Job Filters*\n"
-            f"{WA_DIVIDER}\n"
-            f"• Track: *{block}*\n"
-            f"• City: *{city}*\n"
-            f"• Min Match Score: *{int(cfg.min_match_score or 45)}%*"
-            + footer
-        )
+        is_it = (cfg.active_filter_block or "it") == "it"
+        ai_filt_on = True if cfg.ai_search_filter_enabled is None else bool(cfg.ai_search_filter_enabled)
+        min_sc = int(round(float(cfg.min_match_score if cfg.min_match_score is not None else 45.0)))
+        res_per_src = max(25, int(cfg.results_per_source or 25))
+
+        lines = [
+            "🎯 *Job Categories & Filters*",
+            WA_DIVIDER,
+            f"• Active Track: *{'IT / CS (Block A)' if is_it else 'Non-IT (Block B)'}*",
+        ]
+        if is_it:
+            it_opts = _parse_json_list_safe(cfg.it_selected_options, ["it_all_jobs"])
+            active_it_key = it_opts[0] if it_opts else "it_all_jobs"
+            is_global_rem = active_it_key == "it_global_remote"
+            it_label = IT_OPTION_LABELS.get(active_it_key, active_it_key)
+            city_val = "Disabled (Global Remote active)" if is_global_rem else (cfg.it_city or "Overall Pakistan")
+            unpaid_val = (
+                "⏸️ Disabled (Global Remote active)"
+                if is_global_rem
+                else ("✅ ON" if bool(cfg.paid_internships_only) else "⏸️ OFF")
+            )
+            lines.extend([
+                f"• IT Sub-Category: *{it_label}*",
+                "  ↳ Worldwide by Country: 🔒 Coming Soon / Disabled",
+                f"• 📍 City: *{city_val}*",
+                f"• Exclude Unpaid Internships: {unpaid_val}",
+            ])
+        else:
+            sel_f = cfg.non_it_selected_field or "Electrical Engineering"
+            eff_f = cfg.non_it_effective_field or sel_f
+            field_disp = f"{eff_f} (Custom 'Other')" if sel_f == "Other" else eff_f
+            lvls = _parse_json_list_safe(cfg.non_it_role_levels, ["regular", "freshers_internships"])
+            reg_icon = "✅" if "regular" in lvls else "⏸️"
+            fr_icon = "✅" if "freshers_internships" in lvls else "⏸️"
+            lines.extend([
+                f"• Selected Field: *{field_disp}*",
+                f"• 📍 City: *{cfg.non_it_city or 'Overall Pakistan'}*",
+                "• Role Levels:",
+                f"  ↳ {reg_icon} Regular Jobs",
+                f"  ↳ {fr_icon} Freshers & Internships",
+            ])
+
+        lines.extend([
+            WA_DIVIDER,
+            "⚙️ *Shared Matching Controls*",
+            f"• AI Search Filter: {'✅ ON' if ai_filt_on else '⏸️ OFF'}",
+            f"• 📊 Min Match Score: *{min_sc}%*",
+            f"• 📦 Results Per Source: *{res_per_src}*",
+            "→ Need full account status? Reply full status.",
+        ])
+        return "\n".join(lines)
     if sc == "cvs":
         return (
             f"📄 *CVs Status*\n"
@@ -1271,27 +1317,45 @@ def _render_categories_menu(cfg: AppSettings) -> str:
 def _render_it_menu(cfg: AppSettings) -> str:
     opts = _parse_json_list_safe(cfg.it_selected_options, ["it_all_jobs"])
     cur = opts[0] if opts else "it_all_jobs"
-    unpaid = "ON" if cfg.paid_internships_only else "OFF"
+    cur_label = IT_OPTION_LABELS.get(cur, cur)
+    is_global_rem = cur == "it_global_remote"
+    unpaid = "⏸️ Disabled (Global Remote)" if is_global_rem else ("✅ ON" if cfg.paid_internships_only else "⏸️ OFF")
+    city_txt = "Disabled (Global Remote)" if is_global_rem else (cfg.it_city or "Overall Pakistan")
+    ai_filt = "✅ ON" if (True if cfg.ai_search_filter_enabled is None else bool(cfg.ai_search_filter_enabled)) else "⏸️ OFF"
+    res_cnt = max(25, int(cfg.results_per_source or 25))
     return (
-        f"💻 *IT Block* (Selected: *{cur}* | City: *{cfg.it_city}*)\n"
-        f"1. All IT/CS Jobs\n"
-        f"2. IT Internships & Freshers Only\n"
-        f"3. Global (Worldwide Remote)\n"
-        f"4. Toggle Exclude Unpaid Internships (currently *{unpaid}*)\n"
-        f"5. Change IT City\n"
-        f"0. Back"
+        f"💻 *IT / CS Block (Block A)*\n"
+        f"{WA_DIVIDER}\n"
+        f"• Active: *{cur_label}*\n"
+        f"• 📍 City: *{city_txt}* | Unpaid Excluded: {unpaid}\n"
+        f"• AI Search Filter: {ai_filt} | Results/Source: *{res_cnt}*\n"
+        f"{WA_DIVIDER}\n"
+        f"1️⃣ All IT/CS Jobs\n"
+        f"2️⃣ IT Internships & Freshers Only\n"
+        f"3️⃣ Global (Worldwide Remote)\n"
+        f"4️⃣ Toggle Exclude Unpaid Internships\n"
+        f"5️⃣ Change IT City\n"
+        f"→ 0. Back"
     )
 
 
 def _render_non_it_menu(cfg: AppSettings) -> str:
     lvls = _parse_json_list_safe(cfg.non_it_role_levels, ["regular", "freshers_internships"])
+    reg_icon = "✅" if "regular" in lvls else "⏸️"
+    fr_icon = "✅" if "freshers_internships" in lvls else "⏸️"
+    ai_filt = "✅ ON" if (True if cfg.ai_search_filter_enabled is None else bool(cfg.ai_search_filter_enabled)) else "⏸️ OFF"
+    res_cnt = max(25, int(cfg.results_per_source or 25))
     return (
-        f"🏢 *Non-IT Block* (Field: *{cfg.non_it_effective_field}* | City: *{cfg.non_it_city}*)\n"
-        f"Role Levels: {', '.join(lvls)}\n"
-        f"1. Choose Non-IT Field (35 fields + Other)\n"
-        f"2. Toggle Role Levels (Regular / Freshers)\n"
-        f"3. Change Non-IT City\n"
-        f"0. Back"
+        f"🏢 *Non-IT Block (Block B)*\n"
+        f"{WA_DIVIDER}\n"
+        f"• Field: *{cfg.non_it_effective_field}* | 📍 City: *{cfg.non_it_city or 'Overall Pakistan'}*\n"
+        f"• Role Levels: {reg_icon} Regular | {fr_icon} Freshers & Internships\n"
+        f"• AI Search Filter: {ai_filt} | Results/Source: *{res_cnt}*\n"
+        f"{WA_DIVIDER}\n"
+        f"1️⃣ Choose Non-IT Field (35 fields + Other)\n"
+        f"2️⃣ Toggle Role Levels (Regular / Freshers)\n"
+        f"3️⃣ Change Non-IT City\n"
+        f"→ 0. Back"
     )
 
 
@@ -2168,9 +2232,17 @@ async def handle_whatsapp_message(
     context_obj = {
         "user_name": user.full_name,
         "active_filter_block": cfg.active_filter_block or "it",
+        "it_selected_options": _parse_json_list_safe(cfg.it_selected_options, ["it_all_jobs"]),
         "it_city": cfg.it_city or "Overall Pakistan",
+        "paid_internships_only": bool(cfg.paid_internships_only),
+        "non_it_selected_field": cfg.non_it_selected_field or "Electrical Engineering",
+        "non_it_custom_field": cfg.non_it_custom_field or "",
+        "non_it_effective_field": cfg.non_it_effective_field or cfg.non_it_selected_field or "Electrical Engineering",
         "non_it_field": cfg.non_it_effective_field or cfg.non_it_selected_field or "Electrical Engineering",
         "non_it_city": cfg.non_it_city or "Overall Pakistan",
+        "non_it_role_levels": _parse_json_list_safe(cfg.non_it_role_levels, ["regular", "freshers_internships"]),
+        "ai_search_filter_enabled": True if cfg.ai_search_filter_enabled is None else bool(cfg.ai_search_filter_enabled),
+        "results_per_source": max(25, int(cfg.results_per_source or 25)),
         "auto_scan_timer": _format_timer_label(cfg),
         "whatsapp_quota": f"{quota['used']}/{quota['limit']}",
         "email_enabled": bool(cfg.email_enabled),
