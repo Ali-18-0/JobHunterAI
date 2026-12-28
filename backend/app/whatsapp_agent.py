@@ -1870,7 +1870,7 @@ async def handle_whatsapp_message(
         "2) Categories & City (IT block: All IT, Internships/Freshers, Global Remote, Exclude Unpaid toggle; Non-IT block: 35 predefined fields + custom Other, Role levels Regular/Freshers; 12 Pakistani cities + Overall Pakistan; Min Match Score 0-100); "
         "3) Auto-Scan Timer (Off, 5h, 8h, 12h, 1d); "
         "4) Email Alerts (ON/OFF, add/remove/list up to 5 emails); "
-        "5) CVs & ATS (upload PDF/DOCX up to 5 MB, list, extract details, ATS-proof check, delete with confirmation); "
+        "5) CVs & ATS: Direct PDF/DOCX CV uploads (up to 5 MB) ARE fully supported right inside this WhatsApp chat — users can simply attach and send their PDF or DOCX file directly here without leaving WhatsApp or opening the app! Never claim CV upload is impossible on WhatsApp. Also supports listing CVs, extracting details, ATS-proof checks, and deleting CVs with confirmation; "
         "6) Manual Scan, Top Matched Jobs & Dashboard Status, and Pause WhatsApp Alerts (OFF only). "
         "Exclude locked items (WhatsApp number, turning WhatsApp ON, User LLM edits, Password/2FA/Account delete, Source 6, Telegram, Gmail SMTP) — if asked for any locked item, return actions: [] and state it is only allowed in the Web/Mobile app. "
         "Return ONLY valid JSON."

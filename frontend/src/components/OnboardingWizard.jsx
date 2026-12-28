@@ -190,7 +190,7 @@ export default function OnboardingWizard({
     } catch {
       alreadyDismissed = false;
     }
-    if (!hasSavedAndEnabledWhatsApp && !alreadyDismissed) {
+    if (waAvailable && !hasSavedAndEnabledWhatsApp && !alreadyDismissed) {
       pendingCompletePayloadRef.current = completionPayload;
       setWaPromptMode("post-close");
       return;
@@ -565,7 +565,7 @@ export default function OnboardingWizard({
             includeCategory: false,
             includeAi: false,
           });
-        } else if (!hasSavedWhatsApp) {
+        } else if (waAvailable && !hasSavedWhatsApp) {
           setWaPromptMode("step3-next");
           return;
         }
@@ -643,9 +643,9 @@ export default function OnboardingWizard({
     }
   };
 
-  // Top-right "Skip Setup" — show second popup if WhatsApp is not saved + enabled
+  // Top-right "Skip Setup" — show second popup ONLY if WhatsApp service is available and user has not saved + enabled it
   const handleSkipEntireSetup = async () => {
-    if (!hasSavedAndEnabledWhatsApp) {
+    if (waAvailable && !hasSavedAndEnabledWhatsApp) {
       setWaPromptMode("skip");
       return;
     }
@@ -1017,10 +1017,10 @@ export default function OnboardingWizard({
                 </div>
 
                 {!waAvailable && (
-                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-900 flex items-start gap-2.5">
-                    <Lock size={16} className="shrink-0 mt-0.5 text-amber-700" />
+                  <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-xs sm:text-sm text-sky-900 flex items-start gap-2.5">
+                    <Lock size={16} className="shrink-0 mt-0.5 text-sky-700" />
                     <div>
-                      <strong className="font-extrabold">Currently unavailable</strong> — the WhatsApp gateway is offline right now. You can still save your number or enable WhatsApp Alerts in Settings once the service is back online.
+                      WhatsApp service is currently unavailable; we&apos;ll show it here as soon as it&apos;s back.
                     </div>
                   </div>
                 )}

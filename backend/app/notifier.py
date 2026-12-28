@@ -45,10 +45,13 @@ def _should_send_boundary_note() -> bool:
     return val not in ("0", "false", "no", "off")
 
 
-def _clean_snippet(text: str | None, max_len: int = 200) -> str:
+def _clean_snippet(text: str | None, max_len: int = 140) -> str:
     if not text:
         return ""
     cleaned = re.sub(r"<[^>]+>", " ", str(text))
+    # Strip raw markdown/code fences and JSON-like braces so WhatsApp cards stay crisp
+    cleaned = re.sub(r"```[\s\S]*?```", " ", cleaned)
+    cleaned = re.sub(r"[`*_~#\[\]{}]", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         return ""
@@ -57,22 +60,28 @@ def _clean_snippet(text: str | None, max_len: int = 200) -> str:
     return cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
 
 
+def _clean_apply_url(raw_url: str | None) -> str:
+    u = str(raw_url or "").strip()
+    if not u or " " in u:
+        return ""
+    if u.startswith("http://") or u.startswith("https://"):
+        return u
+    return ""
+
+
 def _format_whatsapp_job_card(idx: int, job) -> str:
     title = (getattr(job, "title", "") or "Untitled Role").strip()
     company = (getattr(job, "company", "") or "Company").strip()
-    score = int(round(float(getattr(job, "match_score", 0) or 0)))
-    url = (getattr(job, "apply_url", "") or "").strip()
+    raw_score = getattr(job, "match_score", None)
+    score_txt = f" | Match: {int(round(float(raw_score)))}%" if raw_score is not None and float(raw_score) > 0 else ""
+    url = _clean_apply_url(getattr(job, "apply_url", None))
 
     lines = [
         "────────────────────",
         f"*{idx}. {title}*",
-        f"Company: {company} | Match: {score}%",
+        f"Company: {company}{score_txt}",
     ]
-    if url:
-        # Keep the full raw job URL un-truncated
-        lines.append(f"Link: {url}")
 
-    # Concise stored metadata lines (omit missing fields cleanly)
     loc = (getattr(job, "location", "") or "").strip()
     work_mode = (getattr(job, "work_mode", "") or "").strip()
     job_type = (getattr(job, "job_type", "") or "").strip()
@@ -85,24 +94,14 @@ def _format_whatsapp_job_card(idx: int, job) -> str:
     if loc_parts:
         lines.append(f"Location: {' '.join(loc_parts)}")
 
-    source = (getattr(job, "source", "") or "").strip().replace("_", " ").title()
-    posted_at = _format_date_ymd(getattr(job, "posted_at", None))
-    deadline = _format_date_ymd(getattr(job, "deadline", None))
-    meta_bits = []
-    if source:
-        meta_bits.append(f"Source: {source}")
-    if posted_at:
-        meta_bits.append(f"Posted: {posted_at}")
-    if deadline:
-        meta_bits.append(f"Due: {deadline}")
-    if meta_bits:
-        lines.append(" | ".join(meta_bits))
-
-    summary = _clean_snippet(getattr(job, "description", None), max_len=200) or _clean_snippet(
-        getattr(job, "match_reason", None), max_len=180
+    summary = _clean_snippet(getattr(job, "description", None), max_len=140) or _clean_snippet(
+        getattr(job, "match_reason", None), max_len=140
     )
     if summary:
         lines.append(f"Summary: {summary}")
+
+    if url:
+        lines.append(f"Apply: {url}")
 
     return "\n".join(lines)
 
@@ -111,18 +110,19 @@ def build_whatsapp_digest_chunks(
     matched_jobs,
     recipient_name: str | None = None,
     max_chars: int = 3500,
+    filter_label: str | None = None,
 ) -> list[str]:
-    """Build clean email-style WhatsApp digest message(s): single message first, else split cleanly between job cards."""
+    """Build clean WhatsApp digest message(s): short header, numbered job cards, clean dividers, safe chunking."""
     if not matched_jobs:
         return []
 
-    display_name = (recipient_name or "").strip() or "Admin"
+    display_name = (recipient_name or "").strip() or "there"
     total = len(matched_jobs)
     plural = "job" if total == 1 else "jobs"
+    filter_line = f"\nFilter: {filter_label.strip()}" if (filter_label or "").strip() else ""
     header = (
-        f"Dear {display_name},\n\n"
-        f"*JobHunter AI — Matched Jobs Digest*\n"
-        f"{total} new matched {plural} found for your profile."
+        f"Hi {display_name},\n"
+        f"*JobHunter AI — {total} New Matched {plural.title()}*{filter_line}"
     )
     footer = (
         "────────────────────\n"
@@ -183,6 +183,29 @@ def build_whatsapp_digest(
     subset = list(matched_jobs[:max_items]) if max_items else list(matched_jobs)
     chunks = build_whatsapp_digest_chunks(subset, recipient_name=recipient_name, max_chars=100000)
     return chunks[0] if chunks else ""
+
+
+def send_whatsapp_text_sync(whatsapp_number: str | None, text: str) -> bool:
+    """Send a single WhatsApp text message synchronously via POST /send (used for one-time welcome messages)."""
+    digits = normalize_whatsapp_number(whatsapp_number)
+    body = (text or "").strip()
+    if not digits or not body:
+        return False
+    api_key = os.getenv("WHATSAPP_SERVICE_API_KEY", "").strip()
+    if not api_key:
+        return False
+    base_url = os.getenv("WHATSAPP_SERVICE_URL", "http://127.0.0.1:3001").strip().rstrip("/")
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(
+                f"{base_url}/send",
+                headers={"x-api-key": api_key},
+                json={"to": digits, "message": body},
+            )
+            return resp.status_code == 200
+    except Exception as exc:
+        print(f"[WHATSAPP WELCOME WARNING] Failed to send welcome message to {digits}: {exc}")
+        return False
 
 
 async def send_whatsapp_digest(

@@ -23,6 +23,7 @@ class User(Base):
     whatsapp_daily_date = Column(String(20), nullable=True)
     wa_last_seen_available = Column(Boolean, default=True, nullable=False)
     wa_back_online_notice_pending = Column(Boolean, default=False, nullable=False)
+    whatsapp_welcome_sent_number = Column(String(40), nullable=True)
     last_scan_at = Column(DateTime(timezone=True), nullable=True)
     profile_updated_at = Column(DateTime(timezone=True), nullable=True)
     cumulative_usage_seconds = Column(Integer, default=0, nullable=False)

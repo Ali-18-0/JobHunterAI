@@ -46,6 +46,7 @@ from .notifier import (
     send_telegram_message,
     send_email_alert,
     send_email_alert_async,
+    send_whatsapp_text_sync,
     is_brevo_configured,
     normalize_whatsapp_number,
 )
@@ -339,6 +340,7 @@ with engine.connect() as conn:
         "ALTER TABLE users ADD COLUMN onboarding_completed_at TIMESTAMP",
         "ALTER TABLE users ADD COLUMN wa_last_seen_available BOOLEAN DEFAULT TRUE",
         "ALTER TABLE users ADD COLUMN wa_back_online_notice_pending BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN whatsapp_welcome_sent_number VARCHAR(40)",
         "ALTER TABLE app_settings ADD COLUMN scan_interval_seconds INTEGER DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN ai_enabled BOOLEAN DEFAULT 0",
         "ALTER TABLE app_settings ADD COLUMN ai_provider VARCHAR(50) DEFAULT 'groq'",
@@ -3029,6 +3031,11 @@ def apply_user_settings_update(
     db.refresh(cfg)
     db.refresh(current_user)
     bump_user_sync_revision(current_user.id)
+
+    # Trigger one-time WhatsApp welcome message if user saved/updated a valid number & alerts are ON
+    saved_norm_wa = normalize_whatsapp_number(getattr(current_user, "whatsapp_number", None))
+    if saved_norm_wa and bool(getattr(current_user, "whatsapp_alerts_enabled", False)):
+        _trigger_one_time_whatsapp_welcome(db, current_user, saved_norm_wa)
     return cfg
 
 
@@ -3135,6 +3142,42 @@ def read_user_sync_revision(current_user: User = Depends(get_current_user)):
     }
 
 
+WHATSAPP_WELCOME_MESSAGE = (
+    "Welcome to *JobHunter AI*! Your AI agent is right here to make things effortless — you can chat with me directly, "
+    "manage your settings, upload your CV (PDF/DOCX), run ATS checks, and control job alerts without even opening the app. "
+    "Just tell me what you need and I'll handle it for you."
+)
+
+
+def _trigger_one_time_whatsapp_welcome(db: Session, user: User, normalized_wa: str) -> None:
+    """Send one-time welcome message via WhatsApp service (idempotent per normalized number)."""
+    import threading
+
+    if not normalized_wa or not bool(getattr(user, "whatsapp_alerts_enabled", False)):
+        return
+    if (getattr(user, "whatsapp_welcome_sent_number", None) or "").strip() == normalized_wa:
+        return
+    user.whatsapp_welcome_sent_number = normalized_wa
+    db.commit()
+
+    def _send_bg():
+        ok = send_whatsapp_text_sync(normalized_wa, WHATSAPP_WELCOME_MESSAGE)
+        if not ok:
+            # Allow retry on next save if gateway was offline
+            db_retry = SessionLocal()
+            try:
+                u_obj = db_retry.query(User).filter(User.id == user.id).first()
+                if u_obj and u_obj.whatsapp_welcome_sent_number == normalized_wa:
+                    u_obj.whatsapp_welcome_sent_number = None
+                    db_retry.commit()
+            except Exception:
+                db_retry.rollback()
+            finally:
+                db_retry.close()
+
+    threading.Thread(target=_send_bg, daemon=True).start()
+
+
 @app.get("/api/whatsapp/availability")
 async def whatsapp_availability(
     force: bool = False,
@@ -3143,6 +3186,10 @@ async def whatsapp_availability(
 ):
     avail = await check_whatsapp_availability(force_refresh=force)
     is_avail = bool(avail.get("available"))
+    has_active_wa = bool(
+        (getattr(current_user, "whatsapp_number", None) or "").strip()
+        and bool(getattr(current_user, "whatsapp_alerts_enabled", False))
+    )
     prev_seen = bool(getattr(current_user, "wa_last_seen_available", True))
     changed = False
     if not is_avail and prev_seen:
@@ -3150,14 +3197,21 @@ async def whatsapp_availability(
         changed = True
     elif is_avail and not prev_seen:
         current_user.wa_last_seen_available = True
-        current_user.wa_back_online_notice_pending = True
+        # Only queue back-online popup if user does NOT already have saved number + alerts enabled
+        current_user.wa_back_online_notice_pending = not has_active_wa
         changed = True
+    elif is_avail and has_active_wa and bool(getattr(current_user, "wa_back_online_notice_pending", False)):
+        current_user.wa_back_online_notice_pending = False
+        changed = True
+
     if changed:
         db.commit()
         db.refresh(current_user)
     return {
         **avail,
-        "back_online_notice": bool(getattr(current_user, "wa_back_online_notice_pending", False)),
+        "back_online_notice": bool(
+            is_avail and not has_active_wa and getattr(current_user, "wa_back_online_notice_pending", False)
+        ),
     }
 
 

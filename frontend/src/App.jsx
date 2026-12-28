@@ -7768,8 +7768,10 @@ export default function App() {
           </div>
         </div>
       )}
-      {/* One-Time WhatsApp Service Back-Online Notice */}
-      {waBackOnlineNotice && user && (
+      {/* One-Time WhatsApp Service Back-Online Notice (suppressed if user already has WhatsApp saved + enabled) */}
+      {waBackOnlineNotice &&
+        user &&
+        !(Boolean((settings?.whatsapp_number || "").trim()) && Boolean(settings?.whatsapp_alerts_enabled)) && (
         <div className="fixed bottom-5 right-5 z-50 max-w-md w-[calc(100%-2.5rem)] bg-white border border-emerald-300 shadow-2xl rounded-2xl p-4 flex items-start gap-3">
           <div className="p-2 rounded-xl bg-emerald-100 text-emerald-700 shrink-0">
             <MessageCircle size={18} />
