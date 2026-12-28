@@ -2201,7 +2201,7 @@ async def handle_whatsapp_voice(
             "reply_text": f"🎤 Could not transcribe your voice note ({err or 'no speech detected'}). Please try again or send a text message.",
         }
 
-    ack_text = f'🎤 *Heard:* "{transcript[:320]}"'
+    ack_text = "Heard"
     result = await handle_whatsapp_message(
         db=db,
         phone_number=phone_number,
