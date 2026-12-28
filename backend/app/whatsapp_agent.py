@@ -930,20 +930,281 @@ def _handle_job_recall(
     return _format_top_jobs(db, user, 5)
 
 
-def _format_top_jobs(db: Session, user: User, limit: int = 5) -> str:
-    lim = max(1, min(8, int(limit or 5)))
-    top_jobs = (
+WA_DIVIDER = "━━━━━━━━━━━━━━━━"
+_NUM_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+_QUESTION_ONLY_RE = re.compile(
+    r"(?:\?\s*$|^(?:is|are|was|were|do|does|did|can|could|what|which|how|show|check|tell|kya|kia|batao|bata)\b)",
+    re.IGNORECASE,
+)
+
+
+def _wa_ordinal(idx: int) -> str:
+    return _NUM_EMOJIS[idx - 1] if 1 <= idx <= len(_NUM_EMOJIS) else f"#{idx}"
+
+
+def _format_confirm_prompt(action_summary: str) -> str:
+    return (
+        f"⚠️ *Confirm Action*\n"
+        f"{WA_DIVIDER}\n"
+        f"→ {action_summary}\n"
+        f"→ Reply *YES* to confirm or *NO* to cancel."
+    )
+
+
+def _clean_wa_summary(text: Optional[str], max_len: int = 120) -> str:
+    if not text:
+        return ""
+    s = re.sub(r"<[^>]+>", " ", str(text))
+    s = re.sub(r"[`*_~#\[\]{}]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+
+def _score_cv_against_job(cv: CVProfile, job: Job) -> float:
+    """
+    Read-only deterministic CV-to-job scorer for re-matching a selected/newly uploaded CV
+    against existing dashboard jobs WITHOUT altering any saved user settings.
+    """
+    job_blob = f"{job.title or ''} {job.company or ''} {job.category or ''} {job.description or ''}".lower()
+    title_low = (job.title or "").lower()
+
+    skills = [
+        s.strip().lower()
+        for s in re.split(r"[,;\n|]+", cv.extracted_skills or "")
+        if len(s.strip()) >= 2
+    ]
+    role_tokens = [
+        t for t in re.findall(r"[a-z0-9+#]+", (cv.target_role or "").lower())
+        if len(t) >= 3 and t not in ("and", "the", "for", "with", "general", "engineer", "developer")
+    ]
+    # Also mine top technical tokens from raw_text if extracted_skills is sparse
+    if len(skills) < 4 and (cv.raw_text or "").strip():
+        extra = [
+            w for w in re.findall(r"[a-zA-Z0-9+#.-]{3,}", cv.raw_text or "")
+            if w.lower() not in ("the", "and", "for", "with", "from", "that", "this", "have", "your", "work")
+        ]
+        seen_e = set(skills)
+        for w in extra[:40]:
+            wl = w.lower()
+            if wl not in seen_e:
+                seen_e.add(wl)
+                skills.append(wl)
+
+    skill_hits = sum(1 for sk in skills if sk in job_blob)
+    skill_denom = max(1, min(len(skills), 10))
+    skill_score = min(65.0, (skill_hits / skill_denom) * 65.0)
+
+    role_hits = sum(1 for rt in role_tokens if rt in title_low or rt in job_blob)
+    role_score = min(25.0, (role_hits / max(1, len(role_tokens))) * 25.0) if role_tokens else 10.0
+
+    # If this job was already scored for this exact CV name, blend with stored AI score
+    stored = float(job.match_score or 0.0)
+    computed = min(99.0, round(skill_score + role_score + (10.0 if skill_hits >= 2 else 0.0), 1))
+    if (job.best_cv_name or "").strip().lower() == (cv.name or "").strip().lower() and stored > 0:
+        return round(max(stored, (stored * 0.7 + computed * 0.3)), 1)
+    if stored > 0:
+        return round((computed * 0.75 + stored * 0.25), 1)
+    return computed
+
+
+def _format_rematch_cv_jobs(
+    db: Session,
+    user: User,
+    cfg: AppSettings,
+    cv: CVProfile,
+    min_score: Optional[float] = None,
+    limit: int = 8,
+) -> str:
+    """Score selected CV against all existing dashboard jobs (read-only, never mutates saved min_match_score)."""
+    threshold = (
+        max(0.0, min(100.0, float(min_score)))
+        if min_score is not None
+        else float(cfg.min_match_score or 45.0)
+    )
+    lim = max(1, min(10, int(limit or 8)))
+    all_jobs = (
         db.query(Job)
         .filter(Job.user_id == user.id, Job.is_active == True)
-        .order_by(Job.match_score.desc(), Job.id.desc())
-        .limit(lim)
         .all()
     )
+    if not all_jobs:
+        return "📭 You have no jobs on your dashboard to match against yet.\n→ Reply *scan now* to fetch fresh openings."
+
+    scored = []
+    for j in all_jobs:
+        sc = _score_cv_against_job(cv, j)
+        if sc >= threshold:
+            scored.append((sc, j))
+    scored.sort(key=lambda pair: (pair[0], pair[1].id), reverse=True)
+
+    if not scored:
+        return (
+            f"🎯 *CV Re-Match — {cv.name}*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Checked *{len(all_jobs)}* dashboard jobs at *≥{int(round(threshold))}%*.\n"
+            f"• No jobs met that threshold.\n"
+            f"→ Your saved min-match setting (*{int(cfg.min_match_score or 45)}%*) was not changed."
+        )
+
+    top_items = scored[:lim]
+    lines = [
+        f"🎯 *CV Re-Match — {cv.name}*",
+        f"• *{len(scored)}* of {len(all_jobs)} dashboard jobs matched *≥{int(round(threshold))}%* (showing top {len(top_items)})",
+    ]
+    for i, (sc, j) in enumerate(top_items, start=1):
+        loc = f" • 📍 {j.location}" if (j.location or "").strip() else ""
+        summ = _clean_wa_summary(j.description or j.match_reason, max_len=110)
+        lines.append(WA_DIVIDER)
+        lines.append(f"{_wa_ordinal(i)} *{j.title}*")
+        lines.append(f"• {j.company}{loc} • 🎯 {int(round(sc))}%")
+        if summ:
+            lines.append(f"• {summ}")
+        if (j.apply_url or "").strip().startswith(("http://", "https://")):
+            lines.append(f"🔗 Apply → {j.apply_url.strip()}")
+    lines.append(WA_DIVIDER)
+    lines.append(f"→ Read-only filter: your saved min-match (*{int(cfg.min_match_score or 45)}%*) stays unchanged.")
+    return "\n".join(lines)
+
+
+def _format_scoped_status(
+    db: Session,
+    user: User,
+    cfg: AppSettings,
+    get_whatsapp_quota_fn: Callable[[Optional[User]], dict],
+    scope: str = "full",
+) -> str:
+    """Return ONLY the specific status block requested, or full status when scope=='full'."""
+    sc = (scope or "full").strip().lower()
+    quota = get_whatsapp_quota_fn(user)
+    slots = _get_user_email_slots(cfg, user)
+    active_em = sum(1 for s in slots if s.get("enabled"))
+    cvs_count = db.query(CVProfile).filter(CVProfile.user_id == user.id).count()
+    total_jobs = db.query(Job).filter(Job.user_id == user.id, Job.is_active == True).count()
+    matching_jobs = (
+        db.query(Job)
+        .filter(
+            Job.user_id == user.id,
+            Job.is_active == True,
+            Job.match_score >= float(cfg.min_match_score or 45.0),
+        )
+        .count()
+    )
+    footer = "\n→ Need full account status? Reply *full status*."
+
+    if sc == "email":
+        icon = "✅" if cfg.email_enabled else "⏸️"
+        return (
+            f"📧 *Email Alerts Status*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Master Toggle: {icon} *{'ON' if cfg.email_enabled else 'OFF'}*\n"
+            f"• Slots: *{len(slots)}/5* configured (*{active_em}* active)\n"
+            + "\n".join(f"• Slot {i}: {s['email']}{' 🔒' if s.get('locked') else ''} — {'✅ ON' if s.get('enabled') else '⏸️ OFF'}" for i, s in enumerate(slots, start=1))
+            + footer
+        )
+    if sc == "whatsapp":
+        icon = "✅" if user.whatsapp_alerts_enabled else "⏸️"
+        return (
+            f"💬 *WhatsApp Alerts Status*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Alerts: {icon} *{'ON' if user.whatsapp_alerts_enabled else 'Paused'}*\n"
+            f"• Daily Digests: *{quota['used']}/{quota['limit']}* used today (resets 12:00 AM)"
+            + footer
+        )
+    if sc == "timer":
+        is_on = bool(cfg.auto_search_enabled) and int(cfg.scan_interval_seconds or 0) > 0
+        icon = "✅" if is_on else "⏸️"
+        return (
+            f"⏱️ *Auto-Scan Timer*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Schedule: {icon} *{_format_timer_label(cfg)}*\n"
+            f"• Last Scan: {cfg.last_run_at or 'Never'}"
+            + footer
+        )
+    if sc == "sources":
+        return (
+            f"🔌 *Job Sources Status*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Active: {_active_sources_summary(cfg)}"
+            + footer
+        )
+    if sc == "filters":
+        block = "IT / CS" if (cfg.active_filter_block or "it") == "it" else f"Non-IT ({cfg.non_it_effective_field})"
+        city = cfg.it_city if (cfg.active_filter_block or "it") == "it" else cfg.non_it_city
+        return (
+            f"🎯 *Job Filters*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Track: *{block}*\n"
+            f"• City: *{city}*\n"
+            f"• Min Match Score: *{int(cfg.min_match_score or 45)}%*"
+            + footer
+        )
+    if sc == "cvs":
+        return (
+            f"📄 *CVs Status*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Uploaded CVs: *{cvs_count}*"
+            + footer
+        )
+    if sc == "jobs":
+        non_matching = max(0, total_jobs - matching_jobs)
+        return (
+            f"💼 *Dashboard Jobs*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Total Jobs: *{total_jobs}*\n"
+            f"• Matching (≥{int(cfg.min_match_score or 45)}%): *{matching_jobs}* | Below: *{non_matching}*"
+            + footer
+        )
+
+    # Full status
+    non_matching = max(0, total_jobs - matching_jobs)
+    block = "IT / CS" if (cfg.active_filter_block or "it") == "it" else f"Non-IT ({cfg.non_it_effective_field})"
+    city = cfg.it_city if (cfg.active_filter_block or "it") == "it" else cfg.non_it_city
+    return (
+        f"📌 *Full Account Status — {user.full_name}*\n"
+        f"{WA_DIVIDER}\n"
+        f"• Jobs: *{total_jobs}* total (*{matching_jobs}* ≥{int(cfg.min_match_score or 45)}%, *{non_matching}* below)\n"
+        f"• Track: *{block}* | City: *{city}*\n"
+        f"• Sources: {_active_sources_summary(cfg)}\n"
+        f"• Auto-Scan: {'✅' if cfg.auto_search_enabled else '⏸️'} *{_format_timer_label(cfg)}* | Last: {cfg.last_run_at or 'Never'}\n"
+        f"• WhatsApp: {'✅ ON' if user.whatsapp_alerts_enabled else '⏸️ Paused'} ({quota['used']}/{quota['limit']} digests today)\n"
+        f"• Email: {'✅ ON' if cfg.email_enabled else '⏸️ OFF'} ({active_em}/{len(slots)} slots active) | CVs: *{cvs_count}*"
+    )
+
+
+def _format_top_jobs(
+    db: Session,
+    user: User,
+    limit: int = 5,
+    min_score: Optional[float] = None,
+) -> str:
+    lim = max(1, min(8, int(limit or 5)))
+    q = db.query(Job).filter(Job.user_id == user.id, Job.is_active == True)
+    if min_score is not None:
+        q = q.filter(Job.match_score >= float(min_score))
+    top_jobs = q.order_by(Job.match_score.desc(), Job.id.desc()).limit(lim).all()
     if not top_jobs:
-        return "No jobs in your dashboard yet. Choose *Run Scan* (or say *scan now*) to fetch fresh openings."
-    lines = [f"💼 *Top {len(top_jobs)} Matched Jobs:*"]
+        if min_score is not None:
+            return f"📭 No dashboard jobs found at *≥{int(round(float(min_score)))}%*.\n→ Your saved settings were not changed."
+        return "📭 No jobs in your dashboard yet.\n→ Reply *scan now* to fetch fresh openings."
+    header = (
+        f"💼 *Top {len(top_jobs)} Matched Jobs (≥{int(round(float(min_score)))}%)*"
+        if min_score is not None
+        else f"💼 *Top {len(top_jobs)} Matched Jobs*"
+    )
+    lines = [header]
     for i, j in enumerate(top_jobs, start=1):
-        lines.append(f"{i}. *{j.title}* — {j.company} ({int(round(j.match_score or 0))}%)\n   {j.apply_url}")
+        loc = f" • 📍 {j.location}" if (j.location or "").strip() else ""
+        summ = _clean_wa_summary(j.description or j.match_reason, max_len=110)
+        lines.append(WA_DIVIDER)
+        lines.append(f"{_wa_ordinal(i)} *{j.title}*")
+        lines.append(f"• {j.company}{loc} • 🎯 {int(round(j.match_score or 0))}%")
+        if summ:
+            lines.append(f"• {summ}")
+        if (j.apply_url or "").strip().startswith(("http://", "https://")):
+            lines.append(f"🔗 Apply → {j.apply_url.strip()}")
     return "\n".join(lines)
 
 
@@ -1127,6 +1388,7 @@ def _render_jobs_status_menu() -> str:
         "📊 *Jobs & Status*\n"
         "1. Account Summary & Quota\n"
         "2. Top 5 Matched Jobs\n"
+        "3. Clear Dashboard Jobs\n"
         "0. Back to Menu"
     )
 
@@ -1612,6 +1874,12 @@ async def _handle_fallback_bot(
             return _with_prefix(_format_status_summary(db, user, cfg, get_whatsapp_quota_fn) + "\n\n" + _render_jobs_status_menu())
         if text == "2":
             return _with_prefix(_format_top_jobs(db, user, 5) + "\n\n" + _render_jobs_status_menu())
+        if text == "3":
+            j_cnt = db.query(Job).filter(Job.user_id == user.id).count()
+            if j_cnt == 0:
+                return _with_prefix("📭 Your dashboard is already empty (0 jobs).\n\n" + _render_jobs_status_menu())
+            _set_pending(user.id, {"type": "clear_jobs_confirm", "count": j_cnt})
+            return _with_prefix(_format_confirm_prompt(f"Clear *{j_cnt}* job(s) from your dashboard."))
         return _unrecognized_reply(_render_jobs_status_menu())
 
     _set_menu_state(user.id, "root")
@@ -1630,6 +1898,7 @@ async def _handle_pending_state(
     pending: Dict[str, Any],
     apply_settings_fn: Callable[[Session, User, dict], AppSettings],
     delete_cv_fn: Callable[[Session, User, CVProfile], int],
+    clear_jobs_fn: Optional[Callable[[Session, User], int]] = None,
 ) -> Optional[str]:
     low = text.strip().lower()
     if low in ("cancel", "stop", "nevermind", "abort", "no", "nahi", "nhi"):
@@ -1667,6 +1936,39 @@ async def _handle_pending_state(
             return f"{err_msg}\n(Or reply *cancel* to abort.)"
         _set_pending(user.id, {"type": "cv_delete", "awaiting_confirm_cv_id": chosen.id})
         return f"⚠️ Confirm delete *{chosen.name}* ({chosen.filename})? Reply *yes* to delete or *cancel*."
+
+    if ptype == "clear_jobs_confirm":
+        if low in ("yes", "confirm", "y", "haan", "han"):
+            _clear_pending(user.id)
+            try:
+                if clear_jobs_fn:
+                    cleared = clear_jobs_fn(db, user)
+                else:
+                    cleared = db.query(Job).filter(Job.user_id == user.id).delete()
+                    db.commit()
+                return (
+                    f"✅ *Dashboard Cleared*\n"
+                    f"{WA_DIVIDER}\n"
+                    f"• Removed *{cleared}* job(s) from your dashboard.\n"
+                    f"→ Reply *scan now* anytime to fetch fresh openings."
+                )
+            except Exception as exc:
+                return f"❌ Could not clear dashboard jobs: {_extract_error_reason(exc)}"
+        _clear_pending(user.id)
+        return "Cancelled. Your dashboard jobs were kept."
+
+    if ptype == "confirm_mutation":
+        if low in ("yes", "confirm", "y", "haan", "han"):
+            updates = pending.get("updates") or {}
+            success_msg = pending.get("success_msg") or "✅ Setting updated."
+            _clear_pending(user.id)
+            try:
+                apply_settings_fn(db, user, updates)
+                return success_msg
+            except Exception as exc:
+                return f"❌ Update failed: {_extract_error_reason(exc)}"
+        _clear_pending(user.id)
+        return "Cancelled. No settings were changed."
 
     if ptype == "pause_wa_confirm":
         if low in ("yes", "confirm", "y", "haan", "han"):
@@ -1741,6 +2043,7 @@ async def handle_whatsapp_message(
     get_whatsapp_quota_fn: Callable[[Optional[User]], dict],
     run_scan_fn: Callable[..., Any],
     delete_cv_fn: Callable[[Session, User, CVProfile], int],
+    clear_jobs_fn: Optional[Callable[[Session, User], int]] = None,
 ) -> Dict[str, Any]:
     # 1. Total silence for unknown/inactive users OR users whose WhatsApp alerts are paused (OFF)
     user = find_active_user_by_whatsapp(db, phone_number)
@@ -1764,7 +2067,7 @@ async def handle_whatsapp_message(
     cfg = get_user_settings_fn(db, user.id)
     admin_cfg, admin_groq_ready = get_primary_admin_groq_config(db, get_user_settings_fn)
 
-    # 2. Pending multi-turn flows (API key verification, CV delete confirmation, WA pause confirmation)
+    # 2. Pending multi-turn flows (API key verification, CV delete confirmation, clear jobs, WA pause, mutation confirm)
     pending = _get_pending(user.id)
     if pending:
         pending_reply = await _handle_pending_state(
@@ -1775,6 +2078,7 @@ async def handle_whatsapp_message(
             pending=pending,
             apply_settings_fn=apply_settings_fn,
             delete_cv_fn=delete_cv_fn,
+            clear_jobs_fn=clear_jobs_fn,
         )
         if pending_reply is not None:
             _append_memory(user.id, "user", raw_text)
@@ -1787,6 +2091,37 @@ async def handle_whatsapp_message(
         _append_memory(user.id, "user", raw_text)
         _append_memory(user.id, "assistant", blocked_reply)
         return {"ok": True, "ignored": False, "reply_text": blocked_reply}
+
+    # 3B. Direct deterministic bot commands (/clearjobs, /rematch, full status) — works in both AI & Fallback mode
+    low_cmd = raw_text.lower().strip()
+    if low_cmd in ("/clearjobs", "clear dashboard", "clear jobs", "clear my jobs", "clear dashboard jobs"):
+        j_cnt = db.query(Job).filter(Job.user_id == user.id).count()
+        if j_cnt == 0:
+            reply = "📭 Your dashboard is already empty (0 jobs)."
+        else:
+            _set_pending(user.id, {"type": "clear_jobs_confirm", "count": j_cnt})
+            reply = _format_confirm_prompt(f"Clear *{j_cnt}* job(s) from your dashboard.")
+        _append_memory(user.id, "user", raw_text)
+        _append_memory(user.id, "assistant", reply)
+        return {"ok": True, "ignored": False, "reply_text": reply}
+
+    if low_cmd in ("full status", "/status"):
+        reply = _format_scoped_status(db, user, cfg, get_whatsapp_quota_fn, scope="full")
+        _append_memory(user.id, "user", raw_text)
+        _append_memory(user.id, "assistant", reply)
+        return {"ok": True, "ignored": False, "reply_text": reply}
+
+    rematch_cmd = re.match(r"^(?:/rematch|rematch(?:\s+cv)?|match\s+(?:my\s+)?cv)(?:\s+(\d{1,3})%?)?$", low_cmd)
+    if rematch_cmd:
+        cvs_now = db.query(CVProfile).filter(CVProfile.user_id == user.id).order_by(CVProfile.id.desc()).all()
+        if not cvs_now:
+            reply = "📄 You don't have any CVs uploaded yet. Send a PDF or DOCX right here to upload one first!"
+        else:
+            pct_arg = float(rematch_cmd.group(1)) if rematch_cmd.group(1) else None
+            reply = _format_rematch_cv_jobs(db, user, cfg, cvs_now[0], min_score=pct_arg)
+        _append_memory(user.id, "user", raw_text)
+        _append_memory(user.id, "assistant", reply)
+        return {"ok": True, "ignored": False, "reply_text": reply}
 
     # 4. If user explicitly asks for menu OR is actively navigating the numbered fallback menu
     active_menu = _get_menu_state(user.id)
@@ -1863,7 +2198,11 @@ async def handle_whatsapp_message(
         "You are JobHunter AI's concise WhatsApp Assistant & Career Advisor. "
         "Match the user's language naturally (English, Roman Urdu, or Urdu). "
         "Keep reply_advice crisp and direct (2-5 short lines max), with at most 1 practical suggestion tailored to their settings/CV. "
-        "Do NOT dump current settings, source ON/OFF states, timer, emails, CV count, quota, or personal-LLM-off notes in normal replies — ONLY report status/settings when the user explicitly asks for status/settings/summary. "
+        "STRICT INTENT SEPARATION (CRITICAL): "
+        "1) READ-ONLY (query/status): Asking a question like 'is my email toggle ON or OFF?' or 'what is my timer?' MUST NEVER mutate/flip any toggle or setting — use status_summary with the exact scope ('email'|'whatsapp'|'sources'|'timer'|'filters'|'cvs'|'jobs'|'full') and answer ONLY what was asked. "
+        "2) TEMPORARY FILTER / MATCH (filter/match): Asking 'show jobs 80% or above' or 'match my CV against dashboard jobs at 80%' MUST use list_jobs(min_score=80) or rematch_cv_jobs(min_score=80) — NEVER emit update_filter(min_match_score=80) for a filter/view query! "
+        "3) MUTATE / DESTRUCTIVE (mutate/update): Only emit setting changes or clear_dashboard_jobs when the user explicitly commands a change. If the user's intent is ambiguous or unclear, return actions: [] and ask ONE clear clarifying question — NEVER guess or execute a mutation. "
+        "Do NOT dump full account status in normal replies unless scope is 'full'. "
         "NEVER claim a setting was changed unless you include the exact action object in actions[]. "
         "When the user asks what options/settings they can change or what you can do, explain the full controllable settings tree clearly in natural conversational language (not raw menu numbers): "
         "1) Job Sources 1-5 (S1 JSearch needs RapidAPI key, S2 Search+Groq needs Groq LLM + Tavily/Serper key, S3 Web+LLM needs Groq LLM, S4 LinkedIn & S5 JobSpy direct toggles); "
@@ -1897,10 +2236,12 @@ Allowed action objects for "actions" array (use [] for pure conversation/advice)
 9. {{"type": "cv_extract", "cv_query": "<name or number or empty>"}}
 10. {{"type": "cv_ats_check", "cv_query": "<name or number or empty>"}}
 11. {{"type": "cv_delete", "cv_query": "<name or number or empty>"}}
-12. {{"type": "status_summary"}}
-13. {{"type": "list_jobs", "limit": 5}}
-14. {{"type": "job_recall", "ordinal": <integer 1-30 or null>, "job_query": "<job title or company name if provided, else empty>", "detail_type": "name"|"description"|"full"}}
-15. {{"type": "show_menu"}}
+12. {{"type": "status_summary", "scope": "email"|"whatsapp"|"sources"|"timer"|"filters"|"cvs"|"jobs"|"full"}}
+13. {{"type": "list_jobs", "limit": 5, "min_score": <optional temporary filter 0-100, does NOT change saved setting>}}
+14. {{"type": "rematch_cv_jobs", "cv_query": "<name or number or empty for latest>", "min_score": <optional temporary threshold 0-100, does NOT change saved setting>, "limit": 8}}
+15. {{"type": "clear_dashboard_jobs"}}  (destructive — always prompts YES/NO confirmation first)
+16. {{"type": "job_recall", "ordinal": <integer 1-30 or null>, "job_query": "<job title or company name if provided, else empty>", "detail_type": "name"|"description"|"full"}}
+17. {{"type": "show_menu"}}
 
 Return ONLY valid JSON:
 {{
@@ -1992,10 +2333,30 @@ Return ONLY valid JSON:
     skip_advice = False
     paused_now = False
 
+    is_question_phrasing = bool(_QUESTION_ONLY_RE.search(raw_text))
+    MUTATING_ACTION_TYPES = {"update_timer", "update_filter", "toggle_source", "pause_whatsapp_alerts"}
+
     for act in actions[:5]:
         if not isinstance(act, dict):
             continue
         atype = str(act.get("type") or "").strip().lower()
+
+        # Server-side Confirmation Guard: never silently mutate saved settings on question-phrased messages
+        is_mutating_email = atype == "email_manage" and str(act.get("operation") or "list").strip().lower() in ("add", "remove", "toggle", "toggle_slot")
+        if is_question_phrasing and (atype in MUTATING_ACTION_TYPES or is_mutating_email):
+            desc_map = {
+                "update_timer": f"Change auto-scan timer to *{act.get('preset', 'new schedule')}*.",
+                "update_filter": "Update your saved job filter settings.",
+                "toggle_source": f"Change *{act.get('source', 'job source')}* to *{'ON' if act.get('enabled', True) else 'OFF'}*.",
+                "pause_whatsapp_alerts": "Pause WhatsApp Alerts (OFF).",
+                "email_manage": f"Update your Email Alerts ({act.get('operation')}).",
+            }
+            action_results.append(
+                f"ℹ️ That looked like a question rather than a change command, so I didn't modify your saved settings.\n"
+                f"→ If you want me to proceed ({desc_map.get(atype, 'update setting')}), please reply with a direct command."
+            )
+            skip_advice = True
+            continue
 
         if atype == "show_menu":
             _set_menu_state(user.id, "root")
@@ -2241,10 +2602,44 @@ Return ONLY valid JSON:
                         skip_advice = True
 
         elif atype == "status_summary":
-            action_results.append(_format_status_summary(db, user, cfg, get_whatsapp_quota_fn))
+            sc_val = str(act.get("scope") or "full").strip().lower()
+            action_results.append(_format_scoped_status(db, user, cfg, get_whatsapp_quota_fn, scope=sc_val))
+            skip_advice = True
 
         elif atype == "list_jobs":
-            action_results.append(_format_top_jobs(db, user, act.get("limit", 5)))
+            ms_val = None
+            if act.get("min_score") is not None:
+                try:
+                    ms_val = float(act.get("min_score"))
+                except Exception:
+                    ms_val = None
+            action_results.append(_format_top_jobs(db, user, act.get("limit", 5), min_score=ms_val))
+            skip_advice = True
+
+        elif atype == "rematch_cv_jobs":
+            chosen, err_msg = _resolve_cv_selection(cvs, str(act.get("cv_query") or ""))
+            if not chosen:
+                action_results.append(err_msg)
+            else:
+                ms_val = None
+                if act.get("min_score") is not None:
+                    try:
+                        ms_val = float(act.get("min_score"))
+                    except Exception:
+                        ms_val = None
+                action_results.append(
+                    _format_rematch_cv_jobs(db, user, cfg, chosen, min_score=ms_val, limit=act.get("limit", 8))
+                )
+            skip_advice = True
+
+        elif atype == "clear_dashboard_jobs":
+            j_cnt = db.query(Job).filter(Job.user_id == user.id).count()
+            if j_cnt == 0:
+                action_results.append("📭 Your dashboard is already empty (0 jobs).")
+            else:
+                _set_pending(user.id, {"type": "clear_jobs_confirm", "count": j_cnt})
+                action_results.append(_format_confirm_prompt(f"Clear *{j_cnt}* job(s) from your dashboard."))
+            skip_advice = True
 
         elif atype == "job_recall":
             ord_val = None

@@ -2627,11 +2627,18 @@ async def generate_job_application(
     }
 
 
+def clear_user_jobs_and_sync(db: Session, user: User) -> int:
+    """Strictly delete all dashboard jobs for `user.id` and bump per-user sync_revision."""
+    deleted = db.query(Job).filter(Job.user_id == user.id).delete()
+    db.commit()
+    bump_user_sync_revision(user.id)
+    return int(deleted or 0)
+
+
 @app.delete("/jobs")
 @app.delete("/jobs/clear")
 def clear_jobs(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    deleted = db.query(Job).filter(Job.user_id == current_user.id).delete()
-    db.commit()
+    deleted = clear_user_jobs_and_sync(db, current_user)
     return {"deleted": deleted}
 
 
@@ -3298,6 +3305,7 @@ async def whatsapp_incoming_webhook(
         get_whatsapp_quota_fn=get_whatsapp_quota,
         run_scan_fn=_run_scan_for_whatsapp_user,
         delete_cv_fn=delete_cv_and_file,
+        clear_jobs_fn=clear_user_jobs_and_sync,
     )
 
 

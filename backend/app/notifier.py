@@ -69,17 +69,24 @@ def _clean_apply_url(raw_url: str | None) -> str:
     return ""
 
 
+_NUM_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+
+def _ordinal_badge(idx: int) -> str:
+    return _NUM_EMOJIS[idx - 1] if 1 <= idx <= len(_NUM_EMOJIS) else f"#{idx}"
+
+
 def _format_whatsapp_job_card(idx: int, job) -> str:
     title = (getattr(job, "title", "") or "Untitled Role").strip()
     company = (getattr(job, "company", "") or "Company").strip()
     raw_score = getattr(job, "match_score", None)
-    score_txt = f" | Match: {int(round(float(raw_score)))}%" if raw_score is not None and float(raw_score) > 0 else ""
+    score_txt = f" • 🎯 {int(round(float(raw_score)))}%" if raw_score is not None and float(raw_score) > 0 else ""
     url = _clean_apply_url(getattr(job, "apply_url", None))
 
     lines = [
-        "────────────────────",
-        f"*{idx}. {title}*",
-        f"Company: {company}{score_txt}",
+        "━━━━━━━━━━━━━━━━",
+        f"{_ordinal_badge(idx)} *{title}*",
+        f"• {company}{score_txt}",
     ]
 
     loc = (getattr(job, "location", "") or "").strip()
@@ -92,16 +99,16 @@ def _format_whatsapp_job_card(idx: int, job) -> str:
     if mode_bits:
         loc_parts.append(f"({' • '.join(mode_bits)})" if loc else " • ".join(mode_bits))
     if loc_parts:
-        lines.append(f"Location: {' '.join(loc_parts)}")
+        lines.append(f"• 📍 {' '.join(loc_parts)}")
 
     summary = _clean_snippet(getattr(job, "description", None), max_len=140) or _clean_snippet(
         getattr(job, "match_reason", None), max_len=140
     )
     if summary:
-        lines.append(f"Summary: {summary}")
+        lines.append(f"• {summary}")
 
     if url:
-        lines.append(f"Apply: {url}")
+        lines.append(f"🔗 Apply → {url}")
 
     return "\n".join(lines)
 
