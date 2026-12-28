@@ -58,6 +58,7 @@ from .whatsapp_agent import (
     find_active_user_by_whatsapp,
     get_primary_admin_groq_config,
     handle_whatsapp_message,
+    handle_whatsapp_voice,
     record_scan_job_snapshot,
 )
 
@@ -3300,6 +3301,39 @@ async def whatsapp_incoming_webhook(
         db=db,
         phone_number=payload.phone_number,
         message_text=payload.message_text,
+        get_user_settings_fn=get_user_settings,
+        apply_settings_fn=apply_user_settings_update,
+        get_whatsapp_quota_fn=get_whatsapp_quota,
+        run_scan_fn=_run_scan_for_whatsapp_user,
+        delete_cv_fn=delete_cv_and_file,
+        clear_jobs_fn=clear_user_jobs_and_sync,
+    )
+
+
+@app.post("/api/whatsapp/voice")
+@app.post("/whatsapp/voice")
+async def whatsapp_incoming_voice(
+    phone_number: str = Form(...),
+    mimetype: str = Form("audio/ogg"),
+    file: UploadFile = File(...),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    db: Session = Depends(get_db),
+):
+    _verify_whatsapp_gateway_key(x_api_key)
+    audio_bytes = await file.read()
+    if not audio_bytes or len(audio_bytes) > 10 * 1024 * 1024:
+        return {
+            "ok": True,
+            "ignored": False,
+            "ack_text": None,
+            "reply_text": "❌ Voice message must be non-empty and under 10 MB.",
+        }
+    return await handle_whatsapp_voice(
+        db=db,
+        phone_number=phone_number,
+        audio_bytes=audio_bytes,
+        filename=os.path.basename(file.filename or "voice.ogg"),
+        mimetype=mimetype,
         get_user_settings_fn=get_user_settings,
         apply_settings_fn=apply_user_settings_update,
         get_whatsapp_quota_fn=get_whatsapp_quota,

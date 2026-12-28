@@ -44,6 +44,12 @@ WA_PAUSED_FINAL_MSG = (
     "🔕 WhatsApp alerts & assistant are now *paused (OFF)*.\n"
     "I won't send further messages or reply here until you re-enable WhatsApp Alerts in the JobHunter AI Web or Mobile app."
 )
+VOICE_UNAVAILABLE_MSG = (
+    "🎤 *Voice Messages Unavailable*\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "• Voice messages cannot be processed right now because your AI Agent is currently unavailable.\n"
+    "→ Please send a text message or bot command instead."
+)
 
 RATE_LIMIT_MAX_MSGS = 6
 RATE_LIMIT_WINDOW_SECS = 60.0
@@ -2098,6 +2104,121 @@ def _parse_llm_json(raw: str) -> Optional[Dict[str, Any]]:
 # MAIN ENTRY POINT: MULTI-TIER LLM CHAIN (USER LLM -> ADMIN GROQ -> FALLBACK)
 # =============================================================================
 
+async def transcribe_voice_with_groq(
+    audio_bytes: bytes,
+    filename: str,
+    mimetype: str,
+    groq_api_key: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Transcribe Urdu/English/Hindi/mixed WhatsApp voice notes using Groq Whisper (whisper-large-v3-turbo)."""
+    if not groq_api_key:
+        return None, "Groq API key not configured."
+    try:
+        async with httpx.AsyncClient(timeout=35.0) as client:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {groq_api_key}"},
+                data={
+                    "model": "whisper-large-v3-turbo",
+                    "response_format": "json",
+                },
+                files={
+                    "file": (filename or "voice.ogg", audio_bytes, mimetype or "audio/ogg"),
+                },
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                text = str(payload.get("text") or "").strip()
+                return (text, None) if text else (None, "Could not detect speech in the voice note.")
+            return None, f"Groq Whisper HTTP {resp.status_code}: {resp.text[:160]}"
+    except Exception as exc:
+        return None, f"Voice transcription failed: {exc}"
+
+
+async def handle_whatsapp_voice(
+    db: Session,
+    phone_number: str,
+    audio_bytes: bytes,
+    filename: str,
+    mimetype: str,
+    get_user_settings_fn: Callable[[Session, int], AppSettings],
+    apply_settings_fn: Callable[[Session, User, dict], AppSettings],
+    get_whatsapp_quota_fn: Callable[[Optional[User]], dict],
+    run_scan_fn: Callable[..., Any],
+    delete_cv_fn: Callable[[Session, User, CVProfile], int],
+    clear_jobs_fn: Optional[Callable[[Session, User], int]] = None,
+) -> Dict[str, Any]:
+    """
+    Handle incoming WhatsApp Voice Note (PTT/audioMessage):
+      - Silently ignore unknown/inactive/paused users.
+      - Check if AI Agent is active FIRST; if only Fallback Bot is active, return VOICE_UNAVAILABLE_MSG without transcribing.
+      - Otherwise transcribe via Groq Whisper (whisper-large-v3-turbo), return ack_text ('Heard: ...'), and execute multi-action planner.
+    """
+    user = find_active_user_by_whatsapp(db, phone_number)
+    if not user or not bool(user.whatsapp_alerts_enabled):
+        return {"ok": True, "ignored": True, "ack_text": None, "reply_text": None}
+
+    if not check_rate_limit(user.id):
+        return {
+            "ok": True,
+            "ignored": False,
+            "ack_text": None,
+            "reply_text": "⏳ Too many messages (max 6/min). Please wait a moment and try again.",
+        }
+
+    cfg = get_user_settings_fn(db, user.id)
+    admin_cfg, admin_groq_ready = get_primary_admin_groq_config(db, get_user_settings_fn)
+    user_llm_on = _is_user_llm_ready(cfg)
+    admin_groq_on = bool(admin_groq_ready and admin_cfg)
+
+    # Guard: if AI Agent is NOT active/available, do NOT transcribe
+    if not user_llm_on and not admin_groq_on:
+        return {"ok": True, "ignored": False, "ack_text": None, "reply_text": VOICE_UNAVAILABLE_MSG}
+
+    # Resolve Groq key for Whisper transcription (User Groq -> Admin Groq -> env GROQ_API_KEY)
+    whisper_key = ""
+    if _is_user_groq_ready(cfg):
+        whisper_key = (cfg.ai_api_key or "").strip()
+    elif admin_groq_on and admin_cfg:
+        whisper_key = (admin_cfg.ai_api_key or "").strip()
+    else:
+        whisper_key = (os.getenv("GROQ_API_KEY") or "").strip()
+
+    if not whisper_key:
+        return {"ok": True, "ignored": False, "ack_text": None, "reply_text": VOICE_UNAVAILABLE_MSG}
+
+    transcript, err = await transcribe_voice_with_groq(
+        audio_bytes=audio_bytes,
+        filename=filename,
+        mimetype=mimetype,
+        groq_api_key=whisper_key,
+    )
+    if err or not transcript:
+        return {
+            "ok": True,
+            "ignored": False,
+            "ack_text": None,
+            "reply_text": f"🎤 Could not transcribe your voice note ({err or 'no speech detected'}). Please try again or send a text message.",
+        }
+
+    ack_text = f'🎤 *Heard:* "{transcript[:320]}"'
+    result = await handle_whatsapp_message(
+        db=db,
+        phone_number=phone_number,
+        message_text=transcript,
+        get_user_settings_fn=get_user_settings_fn,
+        apply_settings_fn=apply_settings_fn,
+        get_whatsapp_quota_fn=get_whatsapp_quota_fn,
+        run_scan_fn=run_scan_fn,
+        delete_cv_fn=delete_cv_fn,
+        clear_jobs_fn=clear_jobs_fn,
+        is_voice_note=True,
+        skip_rate_limit=True,
+    )
+    result["ack_text"] = ack_text
+    return result
+
+
 async def handle_whatsapp_message(
     db: Session,
     phone_number: str,
@@ -2108,13 +2229,15 @@ async def handle_whatsapp_message(
     run_scan_fn: Callable[..., Any],
     delete_cv_fn: Callable[[Session, User, CVProfile], int],
     clear_jobs_fn: Optional[Callable[[Session, User], int]] = None,
+    is_voice_note: bool = False,
+    skip_rate_limit: bool = False,
 ) -> Dict[str, Any]:
     # 1. Total silence for unknown/inactive users OR users whose WhatsApp alerts are paused (OFF)
     user = find_active_user_by_whatsapp(db, phone_number)
     if not user or not bool(user.whatsapp_alerts_enabled):
         return {"ok": True, "ignored": True, "reply_text": None}
 
-    if not check_rate_limit(user.id):
+    if not skip_rate_limit and not check_rate_limit(user.id):
         return {
             "ok": True,
             "ignored": False,
@@ -2270,6 +2393,9 @@ async def handle_whatsapp_message(
         "You are JobHunter AI's concise WhatsApp Assistant & Career Advisor. "
         "Match the user's language naturally (English, Roman Urdu, or Urdu). "
         "Keep reply_advice crisp and direct (2-5 short lines max), with at most 1 practical suggestion tailored to their settings/CV. "
+        "LONG-STORY NOISE FILTERING & MULTI-ACTION PLANNER: "
+        "Users may send long conversational stories or voice-note transcripts in Urdu, Roman Urdu, Hindi, or English containing filler text plus multiple requests in one message (e.g. 'IT ko freshers kar do, timer 5 ghante set karo, aur abhi scan chala do'). "
+        "Ignore filler/storytelling and extract ALL distinct explicit actionable tasks into actions[] in exact sequential order (up to 6 actions). "
         "STRICT INTENT SEPARATION (CRITICAL): "
         "1) READ-ONLY (query/status): Asking a question like 'is my email toggle ON or OFF?' or 'what is my timer?' MUST NEVER mutate/flip any toggle or setting — use status_summary with the exact scope ('email'|'whatsapp'|'sources'|'timer'|'filters'|'cvs'|'jobs'|'full') and answer ONLY what was asked. "
         "2) TEMPORARY FILTER / MATCH (filter/match): Asking 'show jobs 80% or above' or 'match my CV against dashboard jobs at 80%' MUST use list_jobs(min_score=80) or rematch_cv_jobs(min_score=80) — NEVER emit update_filter(min_match_score=80) for a filter/view query! "
@@ -2408,7 +2534,7 @@ Return ONLY valid JSON:
     is_question_phrasing = bool(_QUESTION_ONLY_RE.search(raw_text))
     MUTATING_ACTION_TYPES = {"update_timer", "update_filter", "toggle_source", "pause_whatsapp_alerts"}
 
-    for act in actions[:5]:
+    for act in actions[:6]:
         if not isinstance(act, dict):
             continue
         atype = str(act.get("type") or "").strip().lower()
@@ -2729,7 +2855,23 @@ Return ONLY valid JSON:
 
     parts = []
     if action_results:
-        parts.append("\n\n".join(action_results))
+        if len(action_results) >= 2 or is_voice_note:
+            hdr = "🎤 *Voice Note Processed*" if is_voice_note else "🤖 *Multi-Action Summary*"
+            step_lines = [hdr, WA_DIVIDER]
+            for idx_r, res_txt in enumerate(action_results, start=1):
+                first_line = res_txt.splitlines()[0] if res_txt else ""
+                rest_lines = "\n".join(res_txt.splitlines()[1:])
+                status_tag = (
+                    "⚠️ Reply *YES* to confirm"
+                    if "⚠️" in first_line
+                    else ("❌ Failed" if "❌" in first_line else "✅ Done")
+                )
+                step_lines.append(f"{_wa_ordinal(idx_r)} *Action:* {first_line} → {status_tag}")
+                if rest_lines.strip():
+                    step_lines.append(rest_lines)
+            parts.append("\n".join(step_lines))
+        else:
+            parts.append(action_results[0])
     if reply_advice and not skip_advice:
         parts.append(reply_advice)
 

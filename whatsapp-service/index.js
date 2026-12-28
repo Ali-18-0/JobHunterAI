@@ -25,6 +25,7 @@ const BACKEND_URL = (
   .replace(/\/+$/, "");
 const AUTH_DIR = path.join(__dirname, "auth_info");
 const MAX_CV_BYTES = 5 * 1024 * 1024; // 5 MB cap
+const MAX_VOICE_BYTES = 10 * 1024 * 1024; // 10 MB cap for voice notes
 const ALLOWED_CV_MIMES = new Set([
   "application/pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -112,6 +113,19 @@ function extractIncomingDocument(messageObj) {
   if (unwrapped.documentWithCaptionMessage?.message?.documentMessage) {
     const doc = unwrapped.documentWithCaptionMessage.message.documentMessage;
     return { doc, caption: doc.caption || "" };
+  }
+  return null;
+}
+
+function extractIncomingAudio(messageObj) {
+  if (!messageObj) return null;
+  const unwrapped =
+    messageObj.ephemeralMessage?.message ||
+    messageObj.viewOnceMessage?.message ||
+    messageObj.viewOnceMessageV2?.message ||
+    messageObj;
+  if (unwrapped.audioMessage) {
+    return unwrapped.audioMessage;
   }
   return null;
 }
@@ -224,6 +238,74 @@ async function handleIncomingUpsertMessage(socket, msg) {
         }
       } else {
         console.warn(`[WHATSAPP] Backend /api/whatsapp/cv-upload returned HTTP ${resp.status}`);
+      }
+      return;
+    }
+
+    // 1B. Check for Voice Note / Audio Message (PTT / audioMessage)
+    const audioMsg = extractIncomingAudio(msg.message);
+    if (audioMsg) {
+      const audioLen = Number(audioMsg.fileLength || 0);
+      if (audioLen > MAX_VOICE_BYTES) {
+        await sendHumanReply(
+          digits,
+          "❌ Voice message is too large (max 10 MB). Please send a shorter voice note or text message.",
+          remoteJid
+        );
+        return;
+      }
+
+      const audioBuffer = await downloadMediaMessage(
+        msg,
+        "buffer",
+        {},
+        {
+          logger: pino({ level: "silent" }),
+          reuploadRequest: socket.updateMediaMessage,
+        }
+      );
+
+      if (!audioBuffer || audioBuffer.length === 0 || audioBuffer.length > MAX_VOICE_BYTES) {
+        await sendHumanReply(
+          digits,
+          "❌ Could not process voice message. Please try again or send a text message.",
+          remoteJid
+        );
+        return;
+      }
+
+      const mime = String(audioMsg.mimetype || "audio/ogg; codecs=opus").split(";")[0].trim() || "audio/ogg";
+      const ext = mime.includes("mp4") || mime.includes("m4a")
+        ? "m4a"
+        : mime.includes("mpeg") || mime.includes("mp3")
+        ? "mp3"
+        : mime.includes("wav")
+        ? "wav"
+        : "ogg";
+
+      const form = new FormData();
+      form.append("phone_number", digits);
+      form.append("mimetype", mime);
+      form.append("file", new Blob([audioBuffer], { type: mime }), `voice.${ext}`);
+
+      const resp = await fetch(`${BACKEND_URL}/api/whatsapp/voice`, {
+        method: "POST",
+        headers: { "x-api-key": API_KEY },
+        body: form,
+      });
+
+      if (resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        if (!data.ignored) {
+          if (data.ack_text) {
+            await sendHumanReply(digits, data.ack_text, remoteJid);
+          }
+          if (data.reply_text) {
+            await sendHumanReply(digits, data.reply_text, remoteJid);
+          }
+        }
+      } else {
+        console.warn(`[WHATSAPP] Backend /api/whatsapp/voice returned HTTP ${resp.status}`);
       }
       return;
     }
