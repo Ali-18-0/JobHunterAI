@@ -126,6 +126,7 @@ class CVProfile(Base):
     experience_level = Column(String(100), default="Fresher / Entry-Level")
     ai_summary = Column(Text, default="")
     ai_search_queries = Column(Text, default="")
+    structured_analysis = Column(Text, default="")
     target_role = Column(String(150), default="General IT")
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -164,3 +165,85 @@ class Job(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "source", "source_job_id", name="uq_user_source_job_id"),
     )
+
+
+class EaseApplySettings(Base):
+    __tablename__ = "ease_apply_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    enabled = Column(Boolean, default=False, nullable=False)
+    use_user_email_enabled = Column(Boolean, default=False, nullable=False)
+    selected_cv_id = Column(Integer, ForeignKey("cvs.id", ondelete="SET NULL"), nullable=True)
+    mode = Column(String(20), default="approval", nullable=False)  # "approval" | "auto"
+    daily_cap = Column(Integer, default=10, nullable=False)
+    playwright_fallback_enabled = Column(Boolean, default=False, nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class EaseApplyApplication(Base):
+    __tablename__ = "ease_apply_applications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    job_id = Column(Integer, ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, index=True)
+    normalized_url = Column(String(1000), nullable=False, index=True)
+    company = Column(String(255), nullable=False, index=True)
+    title = Column(String(255), nullable=False, index=True)
+    cv_id = Column(Integer, ForeignKey("cvs.id", ondelete="SET NULL"), nullable=True)
+    channel = Column(String(30), default="http_form", nullable=False)  # "gmail" | "http_form" | "playwright" | "blocked_portal"
+    status = Column(String(30), default="pending_approval", nullable=False)  # "pending_approval" | "sent" | "failed" | "duplicate" | "needs_cv" | "expired" | "removed_blocked"
+    retry_count = Column(Integer, default=0, nullable=False)
+    auto_removed = Column(Boolean, default=False, nullable=False)
+    error_reason = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    sent_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class InboxMessage(Base):
+    __tablename__ = "inbox_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    event_key = Column(String(200), nullable=True, index=True)
+    category = Column(String(30), default="message", nullable=False, index=True)  # "message" | "alert" | "update"
+    sender_name = Column(String(255), nullable=False)
+    sender_email = Column(String(255), nullable=True)
+    company = Column(String(255), nullable=True)
+    role_title = Column(String(255), nullable=True)
+    subject = Column(String(500), nullable=False)
+    body_text = Column(Text, nullable=False)
+    status_badge = Column(String(40), default="Received", nullable=False)  # "Received" | "Under Review" | "Interview" | "Alert"
+    applied_on = Column(String(100), nullable=True)
+    job_id = Column(Integer, ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, index=True)
+    is_read = Column(Boolean, default=False, nullable=False, index=True)
+    is_deleted = Column(Boolean, default=False, nullable=False, index=True)
+    source = Column(String(30), default="system", nullable=False)  # "ease_apply" | "whatsapp" | "gmail" | "system"
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class SupportChatMessage(Base):
+    __tablename__ = "support_chat_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    sender_role = Column(String(20), default="user", nullable=False)  # "user" | "admin"
+    sender_name = Column(String(150), nullable=False)
+    message_text = Column(Text, nullable=False)
+    is_read_by_user = Column(Boolean, default=False, nullable=False)
+    is_read_by_admin = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class AppNotification(Base):
+    __tablename__ = "app_notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = Column(String(40), default="system", nullable=False)  # "support_chat" | "job" | "support_ticket" | "system"
+    title = Column(String(200), nullable=False)
+    body = Column(Text, nullable=False)
+    related_user_id = Column(Integer, nullable=True)
+    is_read = Column(Boolean, default=False, nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+

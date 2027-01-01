@@ -12,8 +12,16 @@ from sqlalchemy.orm import Session
 
 from .ai_web_search import test_search_api_key
 from .ats_checker import run_ats_check
+from .ease_apply import (
+    MAX_EASE_APPLY_RETRIES,
+    compute_job_apply_eligibility,
+    get_or_create_ease_apply_settings,
+    is_playwright_env_enabled,
+    serialize_ease_apply_overview,
+)
+from .inbox import list_inbox_messages, sync_inbox_events_for_user
 from .llm_service import call_llm
-from .models import AppSettings, CVProfile, Job, User
+from .models import AppSettings, CVProfile, EaseApplyApplication, EaseApplySettings, Job, User
 from .notifier import normalize_whatsapp_number
 
 DISABLED_FEATURE_MSG = "Currently this feature is disabled, please try again after some time."
@@ -1061,16 +1069,21 @@ def _format_rematch_cv_jobs(
         )
 
     top_items = scored[:lim]
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    cv_cnt = db.query(CVProfile).filter(CVProfile.user_id == user.id).count()
+    pw_env = is_playwright_env_enabled()
     lines = [
         f"🎯 *CV Re-Match — {cv.name}*",
         f"• *{len(scored)}* of {len(all_jobs)} dashboard jobs matched *≥{int(round(threshold))}%* (showing top {len(top_items)})",
     ]
     for i, (sc, j) in enumerate(top_items, start=1):
         loc = f" • 📍 {j.location}" if (j.location or "").strip() else ""
+        elig = compute_job_apply_eligibility(j.apply_url, j.description, ea_cfg, cv_cnt, pw_env)
         summ = _clean_wa_summary(j.description or j.match_reason, max_len=110)
         lines.append(WA_DIVIDER)
         lines.append(f"{_wa_ordinal(i)} *{j.title}*")
         lines.append(f"• {j.company}{loc} • 🎯 {int(round(sc))}%")
+        lines.append(f"• Channel: {elig['badge']}")
         if summ:
             lines.append(f"• {summ}")
         if (j.apply_url or "").strip().startswith(("http://", "https://")):
@@ -1226,6 +1239,311 @@ def _format_scoped_status(
     )
 
 
+WA_EASE_NO_CV_MSG = (
+    "🔒 *Ease Apply Locked*\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "• Cannot enable Ease Apply — please upload a CV first (send a PDF/DOCX right here or upload in the app)."
+)
+
+
+def _wa_channel_badge(channel: Optional[str]) -> str:
+    ch = str(channel or "").strip().lower()
+    if ch == "gmail":
+        return "✉️ Email"
+    if ch == "playwright":
+        return "🌐 Playwright"
+    if ch == "http_form":
+        return "🌐 Form/Playwright"
+    if ch == "blocked_portal":
+        return "🚫 Blocked"
+    return "⚠️ Check"
+
+
+def _format_ease_apply_status_wa(db: Session, user: User) -> str:
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    ov = serialize_ease_apply_overview(db, user, ea_cfg)
+    st = ov["settings"]
+    gate = ov["cv_gate"]
+    usage = ov["usage"]
+    cnt = ov["counts"]
+
+    if gate["locked_no_cv"]:
+        return WA_EASE_NO_CV_MSG
+
+    sel = gate["selected_cv"]
+    cv_line = f"*{sel['name']}* ({sel['filename']})" if sel else "⚠️ *Not selected yet* (reply `/easeapply cv <number>`)"
+    mode_lbl = "Approval First" if st["mode"] == "approval" else "Auto-Apply"
+    failed_tot = int(cnt.get("failed", 0)) + int(cnt.get("expired", 0))
+    blocked_tot = int(cnt.get("removed_blocked", 0))
+    return (
+        f"⚡ *Ease Apply Status*\n"
+        f"{WA_DIVIDER}\n"
+        f"• Master Toggle: {'✅ ON' if st['enabled'] else '⏸️ OFF'}\n"
+        f"• Email Consent ({user.email}): {'✅ ON' if st['use_user_email_enabled'] else '⏸️ OFF'}\n"
+        f"• Mode: *{mode_lbl}* | Daily Cap: *{usage['sent_today']}/{usage['daily_cap']}* sent today\n"
+        f"• Selected CV: {cv_line}\n"
+        f"• Queue: *{cnt['pending_approval']}* pending | *{cnt['sent']}* sent | *{failed_tot}* failed/expired | *{blocked_tot}* blocked\n"
+        f"• Retry Policy: Auto-removes after *{MAX_EASE_APPLY_RETRIES}/{MAX_EASE_APPLY_RETRIES}* failed attempts or blocked portals\n"
+        f"• Channels: ✉️ Email • 🌐 Form/Playwright • 🚫 Indeed/LinkedIn Blocked\n"
+        f"{WA_DIVIDER}\n"
+        f"→ Commands: `/easeapply on|off`, `/easeapply email on|off`, `/easeapply mode approval|auto`, `/easeapply cap 10`, `/easeapply cv`, `/easeapply queue`, `/easeapply logs`, `/easeapply approve <id>`, `/easeapply retry <id>`, `/easeapply remove <id>`, `/easeapply clear failed|blocked|all`"
+    )
+
+
+def _format_ease_apply_logs_wa(db: Session, user: User, only_pending: bool = False) -> str:
+    q = db.query(EaseApplyApplication).filter(EaseApplyApplication.user_id == user.id)
+    if only_pending:
+        q = q.filter(EaseApplyApplication.status == "pending_approval")
+    rows = q.order_by(EaseApplyApplication.id.desc()).limit(10).all()
+    if not rows:
+        return (
+            "📭 No pending Ease Apply applications right now."
+            if only_pending
+            else "📭 No Ease Apply application logs yet."
+        )
+    hdr = "⏳ *Pending Ease Apply Queue*" if only_pending else "📋 *Recent Ease Apply Logs*"
+    lines = [hdr, WA_DIVIDER]
+    for r in rows:
+        st_icon = {
+            "pending_approval": "⏳",
+            "sent": "✅",
+            "failed": "❌",
+            "expired": "⛔",
+            "removed_blocked": "🚫",
+            "duplicate": "♻️",
+            "needs_cv": "📄",
+        }.get(r.status, "•")
+        ch_badge = _wa_channel_badge(r.channel)
+        retries = int(getattr(r, "retry_count", 0) or 0)
+        retry_tag = f" • Retries: {retries}/{MAX_EASE_APPLY_RETRIES}" if (retries > 0 or r.status in ("failed", "expired", "needs_cv")) else ""
+        auto_rem_tag = " • Auto-removed" if bool(getattr(r, "auto_removed", False)) else ""
+        lines.append(f"{st_icon} *#{r.id}* {r.title} — {r.company}")
+        lines.append(f"  • {ch_badge} • *{r.status}*{retry_tag}{auto_rem_tag}")
+        if r.error_reason:
+            lines.append(f"  ↳ {r.error_reason[:130]}")
+    if only_pending:
+        lines.append("→ Reply `/easeapply approve <id>` or `/easeapply remove <id>`.")
+    else:
+        lines.append("→ Reply `/easeapply approve <id>`, `/easeapply retry <id>`, `/easeapply remove <id>`, or `/easeapply clear failed|blocked|all`.")
+    return "\n".join(lines)
+
+
+def _render_ease_apply_menu(db: Session, user: User) -> str:
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    ov = serialize_ease_apply_overview(db, user, ea_cfg)
+    if ov["cv_gate"]["locked_no_cv"]:
+        return WA_EASE_NO_CV_MSG + "\n\n→ 0. Back to Menu"
+    st = ov["settings"]
+    sel = ov["cv_gate"]["selected_cv"]
+    cv_txt = sel["name"] if sel else "Not selected"
+    return (
+        f"⚡ *Ease Apply Menu*\n"
+        f"{WA_DIVIDER}\n"
+        f"• Status: {'✅ ON' if st['enabled'] else '⏸️ OFF'} | Email Consent: {'✅ ON' if st['use_user_email_enabled'] else '⏸️ OFF'}\n"
+        f"• Mode: *{st['mode']}* | Cap: *{st['daily_cap']}/day* | CV: *{cv_txt}*\n"
+        f"{WA_DIVIDER}\n"
+        f"1️⃣ Toggle Master Ease Apply ON/OFF\n"
+        f"2️⃣ Toggle Email Consent ON/OFF\n"
+        f"3️⃣ Switch Mode (Approval ↔ Auto)\n"
+        f"4️⃣ Set Daily Cap (1–100)\n"
+        f"5️⃣ Select CV for Auto-Apply\n"
+        f"6️⃣ View Pending Queue & Logs\n"
+        f"7️⃣ Clear Failed/Expired Items\n"
+        f"8️⃣ Clear Blocked Portal Items\n"
+        f"9️⃣ Clear Entire Queue (Confirm)\n"
+        f"→ 0. Back to Menu"
+    )
+
+
+async def _execute_ease_apply_operation(
+    db: Session,
+    user: User,
+    operation: str,
+    ease_apply_ops: Optional[Dict[str, Callable[..., Any]]],
+    enabled: Optional[bool] = None,
+    mode: Optional[str] = None,
+    daily_cap: Optional[int] = None,
+    cv_query: str = "",
+    app_id: Optional[int] = None,
+) -> str:
+    op = (operation or "status").strip().lower()
+    cvs = db.query(CVProfile).filter(CVProfile.user_id == user.id).order_by(CVProfile.id.desc()).all()
+    if not cvs:
+        return WA_EASE_NO_CV_MSG
+
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    ops = ease_apply_ops or {}
+
+    if op == "status":
+        return _format_ease_apply_status_wa(db, user)
+    if op == "queue":
+        return _format_ease_apply_logs_wa(db, user, only_pending=True)
+    if op == "logs":
+        return _format_ease_apply_logs_wa(db, user, only_pending=False)
+    if op == "list_cvs":
+        lines = ["📄 *Select a CV for Ease Apply:*", WA_DIVIDER]
+        for i, c in enumerate(cvs, start=1):
+            mark = " ✅ (Selected)" if c.id == ea_cfg.selected_cv_id else ""
+            lines.append(f"{_wa_ordinal(i)} *{c.name}* ({c.filename}){mark}")
+        lines.append("→ Reply `/easeapply cv <number>` to choose.")
+        return "\n".join(lines)
+
+    if op == "select_cv":
+        chosen, err_msg = _resolve_cv_selection(cvs, cv_query)
+        if not chosen:
+            return f"{err_msg}\n→ Reply `/easeapply cv <number>`."
+        try:
+            ops["select_cv"](db, user, chosen.id)
+            return f"✅ Ease Apply CV set to *{chosen.name}* ({chosen.filename})."
+        except Exception as exc:
+            return f"❌ Could not select CV: {_extract_error_reason(exc)}"
+
+    if op == "toggle":
+        next_en = bool(enabled) if enabled is not None else (not bool(ea_cfg.enabled))
+        if next_en and len(cvs) > 1 and not any(c.id == ea_cfg.selected_cv_id for c in cvs):
+            lines = ["⚠️ You have multiple CVs uploaded. Pick which CV to use for Ease Apply before enabling:", WA_DIVIDER]
+            for i, c in enumerate(cvs, start=1):
+                lines.append(f"{_wa_ordinal(i)} *{c.name}* ({c.filename})")
+            lines.append("→ Reply `/easeapply cv <number>` first, then enable Ease Apply.")
+            return "\n".join(lines)
+        try:
+            ops["update"](db, user, {"enabled": next_en})
+            return f"✅ *Ease Apply* is now *{'ON' if next_en else 'OFF'}*."
+        except Exception as exc:
+            return f"❌ Could not update Ease Apply: {_extract_error_reason(exc)}"
+
+    if op == "email_toggle":
+        next_em = bool(enabled) if enabled is not None else (not bool(ea_cfg.use_user_email_enabled))
+        try:
+            ops["update"](db, user, {"use_user_email_enabled": next_em})
+            return f"✅ *Ease Apply Email Consent* ({user.email}) is now *{'ON' if next_em else 'OFF'}*."
+        except Exception as exc:
+            return f"❌ Could not update email consent: {_extract_error_reason(exc)}"
+
+    if op == "set_mode":
+        target_mode = (mode or "").strip().lower()
+        if target_mode not in ("approval", "auto"):
+            target_mode = "auto" if ea_cfg.mode == "approval" else "approval"
+        try:
+            ops["update"](db, user, {"mode": target_mode})
+            lbl = "Approval First" if target_mode == "approval" else "Auto-Apply"
+            return f"✅ *Ease Apply Mode* set to *{lbl}*."
+        except Exception as exc:
+            return f"❌ Could not update mode: {_extract_error_reason(exc)}"
+
+    if op == "set_cap":
+        try:
+            cap_val = int(daily_cap or 10)
+            ops["update"](db, user, {"daily_cap": cap_val})
+            return f"✅ *Ease Apply Daily Cap* set to *{cap_val}/day*."
+        except Exception as exc:
+            return f"❌ Could not update daily cap: {_extract_error_reason(exc)}"
+
+    if op in ("approve", "retry"):
+        if not app_id:
+            return f"❌ Specify the application ID (e.g., `/easeapply {op} 12`)."
+        try:
+            fn = ops["approve"] if op == "approve" else ops["retry"]
+            row = await fn(db, user, int(app_id))
+            r_id = row["id"] if isinstance(row, dict) else row.id
+            r_title = row["title"] if isinstance(row, dict) else row.title
+            r_company = row["company"] if isinstance(row, dict) else row.company
+            r_status = row["status"] if isinstance(row, dict) else row.status
+            r_channel = row["channel"] if isinstance(row, dict) else row.channel
+            r_retries = int((row.get("retry_count", 0) if isinstance(row, dict) else getattr(row, "retry_count", 0)) or 0)
+            r_err = row.get("error_reason") if isinstance(row, dict) else row.error_reason
+            ch_badge = _wa_channel_badge(r_channel)
+            if r_status == "sent":
+                return f"✅ Application *#{r_id}* ({r_title} at {r_company}) was *sent* via {ch_badge}!"
+            return (
+                f"⚠️ Application *#{r_id}* status: *{r_status}* ({ch_badge} • Retries: {r_retries}/{MAX_EASE_APPLY_RETRIES}).\n"
+                f"↳ {r_err or 'Check Ease Apply logs for details.'}"
+            )
+        except Exception as exc:
+            return f"❌ Could not {op} application #{app_id}: {_extract_error_reason(exc)}"
+
+    if op == "remove":
+        if not app_id:
+            return "❌ Specify the application ID to remove (e.g., `/easeapply remove 12`)."
+        try:
+            if "delete" in ops:
+                res = ops["delete"](db, user, int(app_id))
+                return f"🗑️ Removed Ease Apply item *#{app_id}* ({res.get('title', 'job')} — {res.get('company', '')})."
+            row = db.query(EaseApplyApplication).filter(EaseApplyApplication.id == int(app_id), EaseApplyApplication.user_id == user.id).first()
+            if not row:
+                return f"❌ Ease Apply item #{app_id} not found."
+            db.delete(row)
+            db.commit()
+            return f"🗑️ Removed Ease Apply item *#{app_id}*."
+        except Exception as exc:
+            return f"❌ Could not remove item #{app_id}: {_extract_error_reason(exc)}"
+
+    if op in ("clear_failed", "clear_blocked"):
+        scope = "failed" if op == "clear_failed" else "blocked"
+        label = "failed/expired" if scope == "failed" else "blocked portal"
+        try:
+            if "clear" in ops:
+                res = ops["clear"](db, user, scope, confirm=True)
+                deleted = int(res.get("deleted", 0))
+            else:
+                q = db.query(EaseApplyApplication).filter(EaseApplyApplication.user_id == user.id)
+                if scope == "failed":
+                    q = q.filter(EaseApplyApplication.status.in_(("failed", "expired", "needs_cv")))
+                else:
+                    q = q.filter(
+                        (EaseApplyApplication.channel == "blocked_portal")
+                        | (EaseApplyApplication.status == "removed_blocked")
+                    )
+                deleted = q.delete(synchronize_session=False)
+                db.commit()
+            if deleted == 0:
+                return f"📭 No {label} items found in your Ease Apply queue."
+            return f"🧹 Cleared *{deleted}* {label} item(s) from your Ease Apply queue."
+        except Exception as exc:
+            return f"❌ Could not clear {label} items: {_extract_error_reason(exc)}"
+
+    if op == "clear_all":
+        total_cnt = db.query(EaseApplyApplication).filter(EaseApplyApplication.user_id == user.id).count()
+        if total_cnt == 0:
+            return "📭 Your Ease Apply queue is already empty (0 items)."
+        _set_pending(user.id, {"type": "ease_apply_clear_all_confirm", "count": total_cnt})
+        return _format_confirm_prompt(f"Clear ALL *{total_cnt}* item(s) from your Ease Apply queue & log.")
+
+    return _format_ease_apply_status_wa(db, user)
+
+
+def _format_inbox_summary_wa(db: Session, user: User) -> str:
+    """Read-only WhatsApp Inbox summary (syncs latest events idempotently, never mutates settings)."""
+    try:
+        sync_inbox_events_for_user(db, user)
+    except Exception:
+        pass
+    data = list_inbox_messages(db, user, category="all", limit=5, offset=0)
+    counts = data.get("counts") or {}
+    items = data.get("items") or []
+    unread = int(data.get("unread_count", 0))
+    if not items:
+        return (
+            f"📥 *Inbox Summary*\n"
+            f"{WA_DIVIDER}\n"
+            f"• Your inbox is empty (0 messages).\n"
+            f"→ Run a scan or queue an Ease Apply job to receive updates here."
+        )
+    lines = [
+        f"📥 *Inbox Summary ({unread} Unread)*",
+        WA_DIVIDER,
+        f"• Total: *{counts.get('all', len(items))}* | Messages: *{counts.get('message', 0)}* | Alerts: *{counts.get('alert', 0)}* | Updates: *{counts.get('update', 0)}*",
+        WA_DIVIDER,
+    ]
+    for i, it in enumerate(items[:5], start=1):
+        dot = "🟣" if not it.get("is_read") else "✅"
+        lines.append(f"{dot} *{it['sender_name']}* — {it['subject']}")
+        lines.append(f"  • Status: *{it['status_badge']}* (`{it['category']}`)")
+    lines.append(WA_DIVIDER)
+    lines.append("→ Open the *Inbox* tab in JobHunter AI Web to read full messages or mark them read.")
+    return "\n".join(lines)
+
+
 def _format_top_jobs(
     db: Session,
     user: User,
@@ -1241,6 +1559,9 @@ def _format_top_jobs(
         if min_score is not None:
             return f"📭 No dashboard jobs found at *≥{int(round(float(min_score)))}%*.\n→ Your saved settings were not changed."
         return "📭 No jobs in your dashboard yet.\n→ Reply *scan now* to fetch fresh openings."
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    cv_cnt = db.query(CVProfile).filter(CVProfile.user_id == user.id).count()
+    pw_env = is_playwright_env_enabled()
     header = (
         f"💼 *Top {len(top_jobs)} Matched Jobs (≥{int(round(float(min_score)))}%)*"
         if min_score is not None
@@ -1249,10 +1570,12 @@ def _format_top_jobs(
     lines = [header]
     for i, j in enumerate(top_jobs, start=1):
         loc = f" • 📍 {j.location}" if (j.location or "").strip() else ""
+        elig = compute_job_apply_eligibility(j.apply_url, j.description, ea_cfg, cv_cnt, pw_env)
         summ = _clean_wa_summary(j.description or j.match_reason, max_len=110)
         lines.append(WA_DIVIDER)
         lines.append(f"{_wa_ordinal(i)} *{j.title}*")
         lines.append(f"• {j.company}{loc} • 🎯 {int(round(j.match_score or 0))}%")
+        lines.append(f"• Channel: {elig['badge']}")
         if summ:
             lines.append(f"• {summ}")
         if (j.apply_url or "").strip().startswith(("http://", "https://")):
@@ -1287,7 +1610,9 @@ def render_root_menu(
         f"5️⃣ CVs & ATS Check\n"
         f"6️⃣ Run Scan Now\n"
         f"7️⃣ Jobs & Status\n"
-        f"8️⃣ Pause WhatsApp Alerts (OFF only)"
+        f"8️⃣ Pause WhatsApp Alerts (OFF only)\n"
+        f"9️⃣ Ease Apply (Auto-Apply & Queue)\n"
+        f"🔟 Inbox Summary (Unread Messages & Alerts)"
     )
 
 
@@ -1475,6 +1800,7 @@ async def _handle_fallback_bot(
     delete_cv_fn: Callable[[Session, User, CVProfile], int],
     prefix_note: str = "",
     fallback_reason_key: str = "both_off",
+    ease_apply_ops: Optional[Dict[str, Callable[..., Any]]] = None,
 ) -> str:
     text = (raw_text or "").strip()
     low = text.lower()
@@ -1538,8 +1864,69 @@ async def _handle_fallback_bot(
                 "Once paused, I will stop replying here until you re-enable WhatsApp Alerts in the Web or Mobile app.\n"
                 "Reply *yes* to pause, or *0* to cancel."
             )
+        if text == "9":
+            _set_menu_state(user.id, "ease_apply")
+            return _with_prefix(_render_ease_apply_menu(db, user))
+        if text == "10":
+            return _with_prefix(_format_inbox_summary_wa(db, user) + "\n\nReply *menu* for options.")
         _set_menu_state(user.id, "root")
         return _unrecognized_reply(render_root_menu(db, user, cfg, get_whatsapp_quota_fn))
+
+    # --- EASE APPLY SUB-MENU ---
+    if screen == "ease_apply":
+        if text == "0":
+            _set_menu_state(user.id, "root")
+            return _with_prefix(render_root_menu(db, user, cfg, get_whatsapp_quota_fn))
+        cvs_ea = db.query(CVProfile).filter(CVProfile.user_id == user.id).order_by(CVProfile.id.desc()).all()
+        if not cvs_ea:
+            return _with_prefix(WA_EASE_NO_CV_MSG + "\n\n→ 0. Back to Menu")
+        if text == "1":
+            msg = await _execute_ease_apply_operation(db, user, "toggle", ease_apply_ops)
+            return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
+        if text == "2":
+            msg = await _execute_ease_apply_operation(db, user, "email_toggle", ease_apply_ops)
+            return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
+        if text == "3":
+            msg = await _execute_ease_apply_operation(db, user, "set_mode", ease_apply_ops)
+            return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
+        if text == "4":
+            _set_menu_state(user.id, "ease_apply_cap")
+            return _with_prefix("🔢 Enter new Ease Apply Daily Cap (1–100), or *0* to go back:")
+        if text == "5":
+            _set_menu_state(user.id, "ease_apply_cv")
+            msg = await _execute_ease_apply_operation(db, user, "list_cvs", ease_apply_ops)
+            return _with_prefix(msg + "\n→ 0. Back")
+        if text == "6":
+            msg = _format_ease_apply_logs_wa(db, user, only_pending=False)
+            return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
+        if text == "7":
+            msg = await _execute_ease_apply_operation(db, user, "clear_failed", ease_apply_ops)
+            return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
+        if text == "8":
+            msg = await _execute_ease_apply_operation(db, user, "clear_blocked", ease_apply_ops)
+            return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
+        if text == "9":
+            msg = await _execute_ease_apply_operation(db, user, "clear_all", ease_apply_ops)
+            return _with_prefix(msg)
+        return _unrecognized_reply(_render_ease_apply_menu(db, user))
+
+    if screen == "ease_apply_cap":
+        if text == "0":
+            _set_menu_state(user.id, "ease_apply")
+            return _with_prefix(_render_ease_apply_menu(db, user))
+        if text.isdigit():
+            msg = await _execute_ease_apply_operation(db, user, "set_cap", ease_apply_ops, daily_cap=int(text))
+            _set_menu_state(user.id, "ease_apply")
+            return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
+        return _with_prefix("❌ Enter a valid number between 1 and 100, or *0* to go back.")
+
+    if screen == "ease_apply_cv":
+        if text == "0":
+            _set_menu_state(user.id, "ease_apply")
+            return _with_prefix(_render_ease_apply_menu(db, user))
+        msg = await _execute_ease_apply_operation(db, user, "select_cv", ease_apply_ops, cv_query=text)
+        _set_menu_state(user.id, "ease_apply")
+        return _with_prefix(msg + "\n\n" + _render_ease_apply_menu(db, user))
 
     # --- PAUSE WA CONFIRM ---
     if screen == "pause_wa_confirm":
@@ -1969,6 +2356,7 @@ async def _handle_pending_state(
     apply_settings_fn: Callable[[Session, User, dict], AppSettings],
     delete_cv_fn: Callable[[Session, User, CVProfile], int],
     clear_jobs_fn: Optional[Callable[[Session, User], int]] = None,
+    ease_apply_ops: Optional[Dict[str, Callable[..., Any]]] = None,
 ) -> Optional[str]:
     low = text.strip().lower()
     if low in ("cancel", "stop", "nevermind", "abort", "no", "nahi", "nhi"):
@@ -2006,6 +2394,27 @@ async def _handle_pending_state(
             return f"{err_msg}\n(Or reply *cancel* to abort.)"
         _set_pending(user.id, {"type": "cv_delete", "awaiting_confirm_cv_id": chosen.id})
         return f"⚠️ Confirm delete *{chosen.name}* ({chosen.filename})? Reply *yes* to delete or *cancel*."
+
+    if ptype == "ease_apply_clear_all_confirm":
+        if low in ("yes", "confirm", "y", "haan", "han"):
+            _clear_pending(user.id)
+            try:
+                ops = ease_apply_ops or {}
+                if "clear" in ops:
+                    res = ops["clear"](db, user, "all", confirm=True)
+                    cleared = int(res.get("deleted", 0))
+                else:
+                    cleared = db.query(EaseApplyApplication).filter(EaseApplyApplication.user_id == user.id).delete()
+                    db.commit()
+                return (
+                    f"🧹 *Ease Apply Queue Cleared*\n"
+                    f"{WA_DIVIDER}\n"
+                    f"• Removed *{cleared}* item(s) from your Ease Apply queue & log."
+                )
+            except Exception as exc:
+                return f"❌ Could not clear Ease Apply queue: {_extract_error_reason(exc)}"
+        _clear_pending(user.id)
+        return "Cancelled. Your Ease Apply queue was kept."
 
     if ptype == "clear_jobs_confirm":
         if low in ("yes", "confirm", "y", "haan", "han"):
@@ -2147,6 +2556,7 @@ async def handle_whatsapp_voice(
     run_scan_fn: Callable[..., Any],
     delete_cv_fn: Callable[[Session, User, CVProfile], int],
     clear_jobs_fn: Optional[Callable[[Session, User], int]] = None,
+    ease_apply_ops: Optional[Dict[str, Callable[..., Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Handle incoming WhatsApp Voice Note (PTT/audioMessage):
@@ -2212,6 +2622,7 @@ async def handle_whatsapp_voice(
         run_scan_fn=run_scan_fn,
         delete_cv_fn=delete_cv_fn,
         clear_jobs_fn=clear_jobs_fn,
+        ease_apply_ops=ease_apply_ops,
         is_voice_note=True,
         skip_rate_limit=True,
     )
@@ -2229,6 +2640,7 @@ async def handle_whatsapp_message(
     run_scan_fn: Callable[..., Any],
     delete_cv_fn: Callable[[Session, User, CVProfile], int],
     clear_jobs_fn: Optional[Callable[[Session, User], int]] = None,
+    ease_apply_ops: Optional[Dict[str, Callable[..., Any]]] = None,
     is_voice_note: bool = False,
     skip_rate_limit: bool = False,
 ) -> Dict[str, Any]:
@@ -2266,6 +2678,7 @@ async def handle_whatsapp_message(
             apply_settings_fn=apply_settings_fn,
             delete_cv_fn=delete_cv_fn,
             clear_jobs_fn=clear_jobs_fn,
+            ease_apply_ops=ease_apply_ops,
         )
         if pending_reply is not None:
             _append_memory(user.id, "user", raw_text)
@@ -2310,13 +2723,83 @@ async def handle_whatsapp_message(
         _append_memory(user.id, "assistant", reply)
         return {"ok": True, "ignored": False, "reply_text": reply}
 
+    if low_cmd in ("/inbox", "inbox", "check inbox", "my inbox", "unread inbox", "inbox summary"):
+        reply = _format_inbox_summary_wa(db, user)
+        _append_memory(user.id, "user", raw_text)
+        _append_memory(user.id, "assistant", reply)
+        return {"ok": True, "ignored": False, "reply_text": reply}
+
+    # 3C. Direct /easeapply commands (works in BOTH AI Agent mode & Fallback Bot mode)
+    if low_cmd == "/easeapply" or low_cmd.startswith("/easeapply "):
+        ea_arg = raw_text[len("/easeapply"):].strip()
+        ea_low = ea_arg.lower()
+        if not ea_arg:
+            reply = _format_ease_apply_status_wa(db, user)
+        elif ea_low in ("on", "enable"):
+            reply = await _execute_ease_apply_operation(db, user, "toggle", ease_apply_ops, enabled=True)
+        elif ea_low in ("off", "disable"):
+            reply = await _execute_ease_apply_operation(db, user, "toggle", ease_apply_ops, enabled=False)
+        elif ea_low in ("email on", "email enable"):
+            reply = await _execute_ease_apply_operation(db, user, "email_toggle", ease_apply_ops, enabled=True)
+        elif ea_low in ("email off", "email disable"):
+            reply = await _execute_ease_apply_operation(db, user, "email_toggle", ease_apply_ops, enabled=False)
+        elif ea_low in ("mode approval", "mode auto"):
+            reply = await _execute_ease_apply_operation(db, user, "set_mode", ease_apply_ops, mode=ea_low.split()[-1])
+        elif ea_low.startswith("cap "):
+            cap_str = ea_low.split(" ", 1)[1].strip()
+            reply = (
+                await _execute_ease_apply_operation(db, user, "set_cap", ease_apply_ops, daily_cap=int(cap_str))
+                if cap_str.isdigit()
+                else "❌ Provide a numeric cap between 1 and 100 (e.g., `/easeapply cap 15`)."
+            )
+        elif ea_low == "cv":
+            reply = await _execute_ease_apply_operation(db, user, "list_cvs", ease_apply_ops)
+        elif ea_low.startswith("cv "):
+            reply = await _execute_ease_apply_operation(db, user, "select_cv", ease_apply_ops, cv_query=ea_arg[3:].strip())
+        elif ea_low == "queue":
+            reply = await _execute_ease_apply_operation(db, user, "queue", ease_apply_ops)
+        elif ea_low == "logs":
+            reply = await _execute_ease_apply_operation(db, user, "logs", ease_apply_ops)
+        elif ea_low.startswith("approve "):
+            aid = ea_low.split(" ", 1)[1].strip().lstrip("#")
+            reply = (
+                await _execute_ease_apply_operation(db, user, "approve", ease_apply_ops, app_id=int(aid))
+                if aid.isdigit()
+                else "❌ Provide a valid application ID (e.g., `/easeapply approve 12`)."
+            )
+        elif ea_low.startswith("retry "):
+            aid = ea_low.split(" ", 1)[1].strip().lstrip("#")
+            reply = (
+                await _execute_ease_apply_operation(db, user, "retry", ease_apply_ops, app_id=int(aid))
+                if aid.isdigit()
+                else "❌ Provide a valid application ID (e.g., `/easeapply retry 15`)."
+            )
+        elif ea_low.startswith("remove ") or ea_low.startswith("delete "):
+            aid = ea_low.split(" ", 1)[1].strip().lstrip("#")
+            reply = (
+                await _execute_ease_apply_operation(db, user, "remove", ease_apply_ops, app_id=int(aid))
+                if aid.isdigit()
+                else "❌ Provide a valid application ID (e.g., `/easeapply remove 15`)."
+            )
+        elif ea_low in ("clear failed", "clear expired"):
+            reply = await _execute_ease_apply_operation(db, user, "clear_failed", ease_apply_ops)
+        elif ea_low in ("clear blocked", "clear block"):
+            reply = await _execute_ease_apply_operation(db, user, "clear_blocked", ease_apply_ops)
+        elif ea_low in ("clear all", "clear queue", "clear"):
+            reply = await _execute_ease_apply_operation(db, user, "clear_all", ease_apply_ops)
+        else:
+            reply = _format_ease_apply_status_wa(db, user)
+        _append_memory(user.id, "user", raw_text)
+        _append_memory(user.id, "assistant", reply)
+        return {"ok": True, "ignored": False, "reply_text": reply}
+
     # 4. If user explicitly asks for menu OR is actively navigating the numbered fallback menu
     active_menu = _get_menu_state(user.id)
     is_menu_trigger = raw_text.lower() in ("menu", "hi", "hello", "hey", "options", "help", "start")
     is_numeric_nav = bool(active_menu) and (
         raw_text.isdigit()
         or raw_text.lower() in ("next", "prev", "back", "cancel")
-        or active_menu.get("screen") in ("email_add", "email_remove", "email_toggle_slot", "non_it_custom_field", "min_match_input", "pause_wa_confirm", "cv_pick")
+        or active_menu.get("screen") in ("email_add", "email_remove", "email_toggle_slot", "non_it_custom_field", "min_match_input", "pause_wa_confirm", "cv_pick", "ease_apply", "ease_apply_cap", "ease_apply_cv")
     )
     if is_menu_trigger or is_numeric_nav:
         both_off_prefix = ""
@@ -2333,6 +2816,7 @@ async def handle_whatsapp_message(
             run_scan_fn=run_scan_fn,
             delete_cv_fn=delete_cv_fn,
             prefix_note=both_off_prefix,
+            ease_apply_ops=ease_apply_ops,
         )
         return {"ok": True, "ignored": False, "reply_text": reply}
 
@@ -2439,7 +2923,9 @@ Allowed action objects for "actions" array (use [] for pure conversation/advice)
 14. {{"type": "rematch_cv_jobs", "cv_query": "<name or number or empty for latest>", "min_score": <optional temporary threshold 0-100, does NOT change saved setting>, "limit": 8}}
 15. {{"type": "clear_dashboard_jobs"}}  (destructive — always prompts YES/NO confirmation first)
 16. {{"type": "job_recall", "ordinal": <integer 1-30 or null>, "job_query": "<job title or company name if provided, else empty>", "detail_type": "name"|"description"|"full"}}
-17. {{"type": "show_menu"}}
+17. {{"type": "ease_apply_manage", "operation": "status"|"toggle"|"email_toggle"|"set_mode"|"set_cap"|"select_cv"|"list_cvs"|"queue"|"logs"|"approve"|"retry"|"remove"|"clear_failed"|"clear_blocked"|"clear_all", "enabled": true|false (opt), "mode": "approval"|"auto" (opt), "daily_cap": <1-100> (opt), "cv_query": "<number or CV name>" (opt), "app_id": <int> (opt)}}
+18. {{"type": "inbox_summary"}}  (read-only — returns unread inbox count & recent messages/alerts without modifying settings)
+19. {{"type": "show_menu"}}
 
 Return ONLY valid JSON:
 {{
@@ -2469,6 +2955,7 @@ Return ONLY valid JSON:
             delete_cv_fn=delete_cv_fn,
             prefix_note=once_notice,
             fallback_reason_key="both_off",
+            ease_apply_ops=ease_apply_ops,
         )
         return {"ok": True, "ignored": False, "reply_text": fallback_reply}
 
@@ -2519,6 +3006,7 @@ Return ONLY valid JSON:
             delete_cv_fn=delete_cv_fn,
             prefix_note=once_notice,
             fallback_reason_key=reason_key,
+            ease_apply_ops=ease_apply_ops,
         )
         return {"ok": True, "ignored": False, "reply_text": fallback_reply}
 
@@ -2837,6 +3325,48 @@ Return ONLY valid JSON:
             else:
                 _set_pending(user.id, {"type": "clear_jobs_confirm", "count": j_cnt})
                 action_results.append(_format_confirm_prompt(f"Clear *{j_cnt}* job(s) from your dashboard."))
+            skip_advice = True
+
+        elif atype == "ease_apply_manage":
+            ea_op = str(act.get("operation") or "status").strip().lower()
+            is_ea_mutating = ea_op in (
+                "toggle", "email_toggle", "set_mode", "set_cap", "select_cv",
+                "approve", "retry", "remove", "clear_failed", "clear_blocked", "clear_all",
+            )
+            if is_question_phrasing and is_ea_mutating:
+                action_results.append(
+                    "ℹ️ That looked like a question rather than an Ease Apply change command, so I kept your saved Ease Apply settings unchanged.\n"
+                    "→ Reply with a direct command (e.g., `/easeapply on` or `enable ease apply`)."
+                )
+            else:
+                cap_arg = None
+                if act.get("daily_cap") is not None:
+                    try:
+                        cap_arg = int(act.get("daily_cap"))
+                    except Exception:
+                        cap_arg = None
+                aid_arg = None
+                if act.get("app_id") is not None:
+                    try:
+                        aid_arg = int(str(act.get("app_id")).lstrip("#"))
+                    except Exception:
+                        aid_arg = None
+                ea_res = await _execute_ease_apply_operation(
+                    db=db,
+                    user=user,
+                    operation=ea_op,
+                    ease_apply_ops=ease_apply_ops,
+                    enabled=act.get("enabled"),
+                    mode=act.get("mode"),
+                    daily_cap=cap_arg,
+                    cv_query=str(act.get("cv_query") or ""),
+                    app_id=aid_arg,
+                )
+                action_results.append(ea_res)
+            skip_advice = True
+
+        elif atype == "inbox_summary":
+            action_results.append(_format_inbox_summary_wa(db, user))
             skip_advice = True
 
         elif atype == "job_recall":

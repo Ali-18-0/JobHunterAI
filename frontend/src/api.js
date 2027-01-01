@@ -43,6 +43,9 @@ export const confirmResetPassword = (data) =>
   API.post("/auth/reset-password", data).then((r) => r.data);
 export const changePassword = (data) => API.post("/auth/change-password", data).then((r) => r.data);
 export const toggleUser2FA = (enabled) => API.post("/auth/toggle-2fa", { enabled }).then((r) => r.data);
+export const updateUserProfile = (data) => API.patch("/auth/profile", data).then((r) => r.data);
+export const exportUserData = () => API.get("/auth/export-data").then((r) => r.data);
+export const deleteUserAccount = (data) => API.delete("/auth/account", { data }).then((r) => r.data);
 export const verifyAdminOTP = (data) => API.post("/auth/verify-admin-otp", data).then((r) => r.data);
 export const registerUser = (data) => API.post("/auth/register", data).then((r) => r.data);
 export const fetchRegistrationStatus = () => API.get("/auth/registration-status").then((r) => r.data);
@@ -92,6 +95,7 @@ export const fetchCVs = () => API.get("/cvs").then((r) => r.data);
 export const uploadCV = (formData) =>
   API.post("/cvs", formData, { headers: { "Content-Type": "multipart/form-data" } }).then((r) => r.data);
 export const reanalyzeCV = (id) => API.post(`/cvs/${id}/reanalyze`).then((r) => r.data);
+export const activateCV = (id) => API.patch(`/cvs/${id}/activate`).then((r) => r.data);
 export const atsCheckCV = (id) => API.post(`/cvs/${id}/ats-check`).then((r) => r.data);
 export const deleteCV = (id) => API.delete(`/cvs/${id}`).then((r) => r.data);
 
@@ -122,5 +126,54 @@ export const clearAgentLogs = () => API.delete("/agent/logs").then((r) => r.data
 export const fetchFeedbackMilestone = () => API.get("/api/feedback/milestone").then((r) => r.data);
 export const submitFeedbackMilestone = (data) =>
   API.post("/api/feedback/milestone", data).then((r) => r.data);
+
+// Ease Apply APIs
+export const fetchEaseApply = () => API.get("/ease-apply").then((r) => r.data);
+export const updateEaseApplySettings = (data) =>
+  API.put("/ease-apply/settings", data).then((r) => r.data);
+export const selectEaseApplyCV = (cv_id) =>
+  API.post("/ease-apply/select-cv", { cv_id }).then((r) => r.data);
+export const queueEaseApplyJobs = (payload) =>
+  API.post("/ease-apply/queue", payload).then((r) => r.data);
+export const approveEaseApplyApp = (appId) =>
+  API.post(`/ease-apply/${appId}/approve`).then((r) => r.data);
+export const retryEaseApplyApp = (appId) =>
+  API.post(`/ease-apply/${appId}/retry`).then((r) => r.data);
+export const deleteEaseApplyApp = (appId) =>
+  API.delete(`/ease-apply/${appId}`).then((r) => r.data);
+export const clearEaseApplyApps = (scope, confirm = false) =>
+  API.post("/ease-apply/clear", { scope, confirm }).then((r) => r.data);
+export const fetchEaseApplyLogs = () => API.get("/ease-apply/logs").then((r) => r.data);
+
+// Inbox APIs
+export const fetchInbox = (params, config = {}) =>
+  API.get("/inbox", { params, timeout: 15000, ...config }).then((r) => r.data);
+export const fetchInboxUnreadCount = () => API.get("/inbox/unread-count").then((r) => r.data);
+export const markInboxRead = (id) => API.post(`/inbox/${id}/read`).then((r) => r.data);
+export const markInboxUnread = (id) => API.post(`/inbox/${id}/unread`).then((r) => r.data);
+export const deleteInboxMessage = (id) => API.delete(`/inbox/${id}`).then((r) => r.data);
+export const syncInboxEvents = () => API.post("/inbox/sync-events").then((r) => r.data);
+
+// Support, Live Chat & In-App Notification APIs
+export const submitSupportContact = (data) =>
+  API.post("/support/contact", data).then((r) => r.data);
+export const submitBugReport = (data) =>
+  API.post("/support/bug-report", data).then((r) => r.data);
+export const fetchUserSupportChat = (markRead = true) =>
+  API.get("/support/chat", { params: { mark_read: markRead } }).then((r) => r.data);
+export const sendUserSupportChat = (message) =>
+  API.post("/support/chat", { message }).then((r) => r.data);
+export const fetchAdminSupportChats = () =>
+  API.get("/admin/support/chats").then((r) => r.data);
+export const fetchAdminSupportThread = (userId) =>
+  API.get(`/admin/support/chats/${userId}`).then((r) => r.data);
+export const replyAdminSupportChat = (userId, message) =>
+  API.post(`/admin/support/chats/${userId}`, { message }).then((r) => r.data);
+export const fetchInAppNotifications = () =>
+  API.get("/notifications").then((r) => r.data);
+export const markInAppNotificationRead = (id) =>
+  API.post(`/notifications/${id}/read`).then((r) => r.data);
+export const markAllNotificationsRead = () =>
+  API.post("/notifications/read-all").then((r) => r.data);
 
 export default API;

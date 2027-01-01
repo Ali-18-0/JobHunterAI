@@ -1,5 +1,5 @@
 from pydantic import BaseModel, EmailStr
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 from datetime import datetime
 
 
@@ -42,9 +42,22 @@ class UserOut(BaseModel):
     two_fa_enabled: bool = False
     onboarding_completed: bool = False
     onboarding_version: int = 0
+    created_at: Optional[datetime] = None
+    last_active_at: Optional[datetime] = None
+    profile_updated_at: Optional[datetime] = None
+    last_scan_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+class ProfileUpdateIn(BaseModel):
+    full_name: str
+
+
+class DeleteAccountIn(BaseModel):
+    password: str
+    confirmation: str
 
 
 class RegisterVerifyOTP(BaseModel):
@@ -238,9 +251,19 @@ class CVOut(BaseModel):
     target_role: str
     is_active: bool
     created_at: Optional[datetime] = None
+    structured_profile: Optional[Dict[str, Any]] = None
 
     class Config:
         from_attributes = True
+
+
+class EaseApplyEligibilityOut(BaseModel):
+    channel: str
+    code: str
+    badge: str
+    detail: str
+    can_auto_queue: bool = True
+    playwright_active: bool = False
 
 
 class JobOut(BaseModel):
@@ -267,6 +290,7 @@ class JobOut(BaseModel):
     notified: bool
     status: str
     created_at: Optional[datetime] = None
+    apply_eligibility: Optional[EaseApplyEligibilityOut] = None
 
     class Config:
         from_attributes = True
@@ -280,3 +304,140 @@ class AITestIn(BaseModel):
     ai_provider: str = "gemini"
     ai_api_key: str = ""
     ai_model: Optional[str] = None
+
+
+# --- Ease Apply Schemas ---
+
+class EaseApplySettingsUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    use_user_email_enabled: Optional[bool] = None
+    selected_cv_id: Optional[int] = None
+    mode: Optional[str] = None  # "approval" | "auto"
+    daily_cap: Optional[int] = None
+    playwright_fallback_enabled: Optional[bool] = None
+
+
+class EaseApplySelectCVIn(BaseModel):
+    cv_id: int
+
+
+class EaseApplyQueueIn(BaseModel):
+    job_id: Optional[int] = None
+    job_ids: Optional[List[int]] = None
+    cv_id: Optional[int] = None
+
+
+class EaseApplyClearIn(BaseModel):
+    scope: str = "failed"  # "failed" | "blocked" | "all"
+    confirm: bool = False
+
+
+class EaseApplyApplicationOut(BaseModel):
+    id: int
+    user_id: int
+    job_id: Optional[int] = None
+    normalized_url: str
+    company: str
+    title: str
+    cv_id: Optional[int] = None
+    channel: str
+    status: str
+    retry_count: int = 0
+    max_retries: int = 4
+    auto_removed: bool = False
+    can_retry: bool = False
+    error_reason: Optional[str] = None
+    created_at: Optional[datetime] = None
+    sent_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+# --- Inbox Schemas ---
+
+class InboxMessageOut(BaseModel):
+    id: int
+    user_id: int
+    category: str
+    sender_name: str
+    sender_email: Optional[str] = None
+    company: Optional[str] = None
+    role_title: Optional[str] = None
+    subject: str
+    body_text: str
+    status_badge: str
+    applied_on: Optional[str] = None
+    job_id: Optional[int] = None
+    is_read: bool = False
+    is_deleted: bool = False
+    source: str = "system"
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class InboxListOut(BaseModel):
+    items: List[InboxMessageOut] = []
+    total: int = 0
+    unread_count: int = 0
+    counts: Dict[str, int] = {}
+
+
+class InboxUnreadCountOut(BaseModel):
+    unread_count: int = 0
+    counts: Dict[str, int] = {}
+
+
+# --- Support, Live Chat & In-App Notifications Schemas ---
+
+class SupportContactIn(BaseModel):
+    category: str = "General"
+    subject: Optional[str] = ""
+    message: str
+
+
+class BugReportIn(BaseModel):
+    message: str
+    page: Optional[str] = None
+
+
+class SupportChatSendIn(BaseModel):
+    message: str
+
+
+class SupportChatMessageOut(BaseModel):
+    id: int
+    user_id: int
+    sender_role: str
+    sender_name: str
+    message_text: str
+    is_read_by_user: bool = False
+    is_read_by_admin: bool = False
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class AdminChatThreadOut(BaseModel):
+    user_id: int
+    user_name: str
+    user_email: str
+    last_message: str
+    last_sender_role: str
+    last_message_at: Optional[datetime] = None
+    unread_count: int = 0
+    total_messages: int = 0
+
+
+class AppNotificationOut(BaseModel):
+    id: int
+    source_type: str = "notification"  # "notification" | "inbox"
+    kind: str = "system"
+    title: str
+    body: str
+    related_user_id: Optional[int] = None
+    is_read: bool = False
+    created_at: Optional[datetime] = None

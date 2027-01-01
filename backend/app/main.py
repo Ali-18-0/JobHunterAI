@@ -25,20 +25,23 @@ from sqlalchemy import text
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from .database import Base, engine, SessionLocal, get_db
-from .models import User, Job, CVProfile, AppSettings, AgentLog
+from .models import User, Job, CVProfile, AppSettings, AgentLog, EaseApplySettings, EaseApplyApplication, InboxMessage, SupportChatMessage, AppNotification
 from .schemas import (
     UserRegister, AccessRequestIn, UserLogin, UserOut, TokenOut, AdminUserOut,
     AdminOTPVerify, RegisterVerifyOTP, UserOTPVerify,
     ForgotPasswordRequest, ResetPasswordConfirm,
-    ChangePasswordIn, Toggle2FAIn,
+    ChangePasswordIn, Toggle2FAIn, ProfileUpdateIn, DeleteAccountIn,
     JobOut, CVOut, TelegramTest, AITestIn, SettingsOut, SettingsUpdate,
     AdminActivityEvent,
+    EaseApplySettingsUpdate, EaseApplySelectCVIn, EaseApplyQueueIn, EaseApplyClearIn, EaseApplyApplicationOut,
+    InboxMessageOut, InboxListOut, InboxUnreadCountOut,
+    SupportContactIn, BugReportIn, SupportChatSendIn, SupportChatMessageOut, AdminChatThreadOut, AppNotificationOut,
 )
 from .auth import (
     hash_password, verify_password, create_access_token,
     decode_access_token, get_current_user, require_admin
 )
-from .cv_parser import extract_text_from_file, analyze_cv_with_ai
+from .cv_parser import extract_text_from_file, analyze_cv_with_ai, get_or_build_structured_profile
 from . import agent as _agent_module
 from .agent import run_agent_for_user
 from .ai_web_search import test_search_api_key
@@ -53,6 +56,30 @@ from .notifier import (
 from .llm_service import test_llm_connection
 from .cover_letter_service import generate_tailored_application
 from .ats_checker import run_ats_check
+from .ease_apply import (
+    BLOCKED_PORTAL_MSG,
+    EMAIL_CONSENT_REQUIRED_MSG,
+    MAX_EASE_APPLY_RETRIES,
+    MULTI_CV_REQUIRED_MSG,
+    NO_CV_ERROR_MSG,
+    can_retry_application,
+    classify_apply_channel,
+    compute_job_apply_eligibility,
+    execute_ease_apply_application,
+    find_duplicate_application,
+    get_or_create_ease_apply_settings,
+    is_playwright_env_enabled,
+    normalize_apply_url,
+    serialize_ease_apply_application,
+    serialize_ease_apply_overview,
+    validate_cv_gate,
+)
+from .inbox import (
+    _serialize_inbox_item,
+    get_inbox_counts,
+    list_inbox_messages,
+    sync_inbox_events_for_user,
+)
 from .whatsapp_agent import (
     DISABLED_FEATURE_MSG as WA_DISABLED_FEATURE_MSG,
     find_active_user_by_whatsapp,
@@ -367,9 +394,12 @@ with engine.connect() as conn:
         "ALTER TABLE cvs ADD COLUMN experience_level VARCHAR(100) DEFAULT 'Fresher / Entry-Level'",
         "ALTER TABLE cvs ADD COLUMN ai_summary TEXT DEFAULT ''",
         "ALTER TABLE cvs ADD COLUMN ai_search_queries TEXT DEFAULT ''",
+        "ALTER TABLE cvs ADD COLUMN structured_analysis TEXT DEFAULT ''",
         "ALTER TABLE jobs ADD COLUMN missing_skills TEXT",
         "ALTER TABLE agent_logs ADD COLUMN run_id VARCHAR(64)",
         "ALTER TABLE agent_logs ADD COLUMN source_tag VARCHAR(120)",
+        "ALTER TABLE ease_apply_applications ADD COLUMN retry_count INTEGER DEFAULT 0",
+        "ALTER TABLE ease_apply_applications ADD COLUMN auto_removed BOOLEAN DEFAULT FALSE",
     ]
     for stmt in migrations:
         try:
@@ -2028,6 +2058,197 @@ def toggle_user_2fa(
     return current_user
 
 
+@app.patch("/auth/profile", response_model=UserOut)
+def update_user_profile(
+    payload: ProfileUpdateIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cleaned_name = (payload.full_name or "").strip()
+    if len(cleaned_name) < 2 or len(cleaned_name) > 120:
+        raise HTTPException(
+            status_code=400,
+            detail="Display name must be between 2 and 120 characters.",
+        )
+    current_user.full_name = cleaned_name
+    current_user.profile_updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(current_user)
+    try:
+        bump_user_sync_revision(current_user.id)
+    except Exception:
+        pass
+    return current_user
+
+
+@app.get("/auth/export-data")
+def export_user_data(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cfg = db.query(AppSettings).filter(AppSettings.user_id == current_user.id).first()
+    cvs = (
+        db.query(CVProfile)
+        .filter(CVProfile.user_id == current_user.id)
+        .order_by(CVProfile.created_at.desc())
+        .all()
+    )
+    jobs = (
+        db.query(Job)
+        .filter(Job.user_id == current_user.id)
+        .order_by(Job.discovered_at.desc())
+        .limit(500)
+        .all()
+    )
+    ea_cfg = (
+        db.query(EaseApplySettings)
+        .filter(EaseApplySettings.user_id == current_user.id)
+        .first()
+    )
+    ea_apps = (
+        db.query(EaseApplyApplication)
+        .filter(EaseApplyApplication.user_id == current_user.id)
+        .order_by(EaseApplyApplication.created_at.desc())
+        .limit(200)
+        .all()
+    )
+    inbox_rows = (
+        db.query(InboxMessage)
+        .filter(InboxMessage.user_id == current_user.id, InboxMessage.is_deleted == False)
+        .order_by(InboxMessage.created_at.desc())
+        .limit(200)
+        .all()
+    )
+
+    def _iso(dt):
+        return dt.isoformat() if dt else None
+
+    return {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "account": {
+            "id": current_user.id,
+            "full_name": current_user.full_name,
+            "email": current_user.email,
+            "role": current_user.role,
+            "two_fa_enabled": bool(current_user.two_fa_enabled),
+            "created_at": _iso(current_user.created_at),
+            "last_active_at": _iso(current_user.last_active_at),
+            "last_scan_at": _iso(current_user.last_scan_at),
+        },
+        "preferences": {
+            "active_filter_block": getattr(cfg, "active_filter_block", "it") if cfg else "it",
+            "it_city": getattr(cfg, "it_city", "Karachi") if cfg else "Karachi",
+            "non_it_city": getattr(cfg, "non_it_city", "Karachi") if cfg else "Karachi",
+            "min_match_score": getattr(cfg, "min_match_score", 0) if cfg else 0,
+            "auto_search_enabled": bool(getattr(cfg, "auto_search_enabled", False)) if cfg else False,
+            "scan_interval_seconds": getattr(cfg, "scan_interval_seconds", 0) if cfg else 0,
+            "email_enabled": bool(getattr(cfg, "email_enabled", False)) if cfg else False,
+            "telegram_enabled": bool(getattr(cfg, "telegram_enabled", False)) if cfg else False,
+            "whatsapp_alerts_enabled": bool(current_user.whatsapp_alerts_enabled),
+        },
+        "cvs": [
+            {
+                "id": cv.id,
+                "name": cv.name,
+                "filename": cv.filename,
+                "target_role": cv.target_role,
+                "is_active": bool(cv.is_active),
+                "skills": cv.skills or "",
+                "created_at": _iso(cv.created_at),
+            }
+            for cv in cvs
+        ],
+        "jobs": [
+            {
+                "id": j.id,
+                "title": j.title,
+                "company": j.company,
+                "location": j.location,
+                "work_mode": j.work_mode,
+                "job_type": j.job_type,
+                "match_score": j.match_score,
+                "status": j.status,
+                "source": j.source,
+                "url": j.url,
+                "posted_at": j.posted_at,
+                "discovered_at": _iso(j.discovered_at),
+            }
+            for j in jobs
+        ],
+        "ease_apply": {
+            "settings": {
+                "enabled": bool(ea_cfg.enabled) if ea_cfg else False,
+                "use_user_email_enabled": bool(ea_cfg.use_user_email_enabled) if ea_cfg else False,
+                "selected_cv_id": ea_cfg.selected_cv_id if ea_cfg else None,
+                "mode": ea_cfg.mode if ea_cfg else "approval",
+                "daily_cap": ea_cfg.daily_cap if ea_cfg else 10,
+            },
+            "applications": [
+                {
+                    "id": a.id,
+                    "company": a.company,
+                    "title": a.title,
+                    "channel": a.channel,
+                    "status": a.status,
+                    "retry_count": a.retry_count,
+                    "created_at": _iso(a.created_at),
+                    "sent_at": _iso(a.sent_at),
+                }
+                for a in ea_apps
+            ],
+        },
+        "inbox": [
+            {
+                "id": m.id,
+                "category": m.category,
+                "sender_name": m.sender_name,
+                "company": m.company,
+                "role_title": m.role_title,
+                "subject": m.subject,
+                "status_badge": m.status_badge,
+                "is_read": bool(m.is_read),
+                "created_at": _iso(m.created_at),
+            }
+            for m in inbox_rows
+        ],
+    }
+
+
+@app.delete("/auth/account")
+def delete_own_account(
+    payload: DeleteAccountIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if current_user.role == "admin":
+        raise HTTPException(
+            status_code=400,
+            detail="System Administrator accounts cannot be self-deleted.",
+        )
+    if (payload.confirmation or "").strip().upper() != "DELETE":
+        raise HTTPException(
+            status_code=400,
+            detail="Please type DELETE to confirm permanent account deletion.",
+        )
+    if not verify_password(payload.password or "", current_user.hashed_password):
+        raise HTTPException(
+            status_code=400,
+            detail="Incorrect password. Account deletion canceled.",
+        )
+
+    uid = current_user.id
+    db.query(InboxMessage).filter(InboxMessage.user_id == uid).delete()
+    db.query(EaseApplyApplication).filter(EaseApplyApplication.user_id == uid).delete()
+    db.query(EaseApplySettings).filter(EaseApplySettings.user_id == uid).delete()
+    db.query(Job).filter(Job.user_id == uid).delete()
+    db.query(CVProfile).filter(CVProfile.user_id == uid).delete()
+    db.query(AppSettings).filter(AppSettings.user_id == uid).delete()
+    db.query(AgentLog).filter(AgentLog.user_id == uid).delete()
+    db.delete(current_user)
+    db.commit()
+    return {"deleted": True, "message": "Your account and all associated data have been permanently deleted."}
+
+
 # ========================
 # ADMIN PORTAL ENDPOINTS
 # ========================
@@ -2473,6 +2694,23 @@ def _job_hybrid_rank_key(job: Job, now_utc: datetime) -> tuple:
     return (hybrid_score, posted_ts, base_score, int(job.id or 0))
 
 
+def _serialize_job_with_eligibility(
+    job: Job,
+    ea_cfg: Optional[EaseApplySettings],
+    cv_count: int,
+    pw_env: bool,
+) -> dict:
+    data = JobOut.model_validate(job).model_dump()
+    data["apply_eligibility"] = compute_job_apply_eligibility(
+        apply_url=job.apply_url,
+        description=job.description,
+        ea_cfg=ea_cfg,
+        cv_count=cv_count,
+        playwright_env_enabled=pw_env,
+    )
+    return data
+
+
 @app.get("/jobs", response_model=List[JobOut])
 def list_jobs(
     min_score: int = 0,
@@ -2492,7 +2730,10 @@ def list_jobs(
     jobs = q.all()
     now_utc = datetime.now(timezone.utc)
     jobs.sort(key=lambda j: _job_hybrid_rank_key(j, now_utc), reverse=True)
-    return jobs
+    ea_cfg = get_or_create_ease_apply_settings(db, current_user.id)
+    cv_count = db.query(CVProfile).filter(CVProfile.user_id == current_user.id).count()
+    pw_env = is_playwright_env_enabled()
+    return [_serialize_job_with_eligibility(j, ea_cfg, cv_count, pw_env) for j in jobs]
 
 
 @app.get("/jobs/grouped")
@@ -2558,12 +2799,16 @@ def list_jobs_grouped(
         else:
             buckets[bucket_key]["lowest"].append(j)
 
+    ea_cfg = get_or_create_ease_apply_settings(db, current_user.id)
+    cv_count = db.query(CVProfile).filter(CVProfile.user_id == current_user.id).count()
+    pw_env = is_playwright_env_enabled()
+
     for key, _ in source_defs:
         b = buckets[key]
         b["best"].sort(key=lambda j: _job_hybrid_rank_key(j, now_utc), reverse=True)
         b["lowest"].sort(key=lambda j: (float(j.match_score or 0.0), int(j.id or 0)))
-        b["best"] = [JobOut.model_validate(j).model_dump() for j in b["best"]]
-        b["lowest"] = [JobOut.model_validate(j).model_dump() for j in b["lowest"]]
+        b["best"] = [_serialize_job_with_eligibility(j, ea_cfg, cv_count, pw_env) for j in b["best"]]
+        b["lowest"] = [_serialize_job_with_eligibility(j, ea_cfg, cv_count, pw_env) for j in b["lowest"]]
         b["best_count"] = len(b["best"])
         b["lowest_count"] = len(b["lowest"])
         b["total_count"] = b["best_count"] + b["lowest_count"]
@@ -2643,9 +2888,16 @@ def clear_jobs(current_user: User = Depends(get_current_user), db: Session = Dep
     return {"deleted": deleted}
 
 
+def _serialize_cv(cv: CVProfile) -> dict:
+    data = CVOut.model_validate(cv).model_dump()
+    data["structured_profile"] = get_or_build_structured_profile(cv)
+    return data
+
+
 @app.get("/cvs", response_model=List[CVOut])
 def list_cvs(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.query(CVProfile).filter(CVProfile.user_id == current_user.id).order_by(CVProfile.id.desc()).all()
+    rows = db.query(CVProfile).filter(CVProfile.user_id == current_user.id).order_by(CVProfile.id.desc()).all()
+    return [_serialize_cv(r) for r in rows]
 
 
 @app.post("/cvs", response_model=CVOut)
@@ -2658,8 +2910,8 @@ async def upload_cv(
     db: Session = Depends(get_db),
 ):
     ext = os.path.splitext(file.filename)[1].lower()
-    if ext not in [".pdf", ".docx"]:
-        raise HTTPException(status_code=400, detail="Only PDF and DOCX files are supported.")
+    if ext not in [".pdf", ".docx", ".txt"]:
+        raise HTTPException(status_code=400, detail="Only PDF, DOCX, and TXT files are supported.")
 
     safe_filename = f"user_{current_user.id}_{int(datetime.utcnow().timestamp())}_{file.filename}"
     file_path = os.path.join(UPLOAD_DIR, safe_filename)
@@ -2688,6 +2940,7 @@ async def upload_cv(
         experience_level=analysis["experience_level"],
         ai_summary=analysis["summary"],
         ai_search_queries=", ".join(analysis["search_queries"]),
+        structured_analysis=json.dumps(analysis.get("structured_profile") or {}, ensure_ascii=False),
     )
     db.add(cv_obj)
     now_cv_utc = datetime.now(timezone.utc)
@@ -2696,7 +2949,7 @@ async def upload_cv(
     db.commit()
     db.refresh(cv_obj)
     bump_user_sync_revision(current_user.id)
-    return cv_obj
+    return _serialize_cv(cv_obj)
 
 
 @app.post("/cvs/{cv_id}/reanalyze", response_model=CVOut)
@@ -2723,10 +2976,31 @@ async def reanalyze_cv(
     cv.experience_level = analysis["experience_level"]
     cv.ai_summary = analysis["summary"]
     cv.ai_search_queries = ", ".join(analysis["search_queries"])
+    cv.structured_analysis = json.dumps(analysis.get("structured_profile") or {}, ensure_ascii=False)
     current_user.profile_updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(cv)
-    return cv
+    bump_user_sync_revision(current_user.id)
+    return _serialize_cv(cv)
+
+
+@app.patch("/cvs/{cv_id}/activate", response_model=CVOut)
+def activate_cv(
+    cv_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    user_cvs = db.query(CVProfile).filter(CVProfile.user_id == current_user.id).all()
+    target = next((c for c in user_cvs if c.id == cv_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="CV not found.")
+    for c in user_cvs:
+        c.is_active = (c.id == cv_id)
+    current_user.profile_updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(target)
+    bump_user_sync_revision(current_user.id)
+    return _serialize_cv(target)
 
 
 @app.post("/cvs/{cv_id}/ats-check")
@@ -3297,6 +3571,14 @@ async def whatsapp_incoming_webhook(
     db: Session = Depends(get_db),
 ):
     _verify_whatsapp_gateway_key(x_api_key)
+    ease_ops = {
+        "update": update_ease_apply_settings_internal,
+        "select_cv": select_ease_apply_cv_internal,
+        "approve": approve_ease_apply_app_internal,
+        "retry": retry_ease_apply_app_internal,
+        "delete": delete_ease_apply_app_internal,
+        "clear": clear_ease_apply_apps_internal,
+    }
     return await handle_whatsapp_message(
         db=db,
         phone_number=payload.phone_number,
@@ -3307,6 +3589,7 @@ async def whatsapp_incoming_webhook(
         run_scan_fn=_run_scan_for_whatsapp_user,
         delete_cv_fn=delete_cv_and_file,
         clear_jobs_fn=clear_user_jobs_and_sync,
+        ease_apply_ops=ease_ops,
     )
 
 
@@ -3328,6 +3611,14 @@ async def whatsapp_incoming_voice(
             "ack_text": None,
             "reply_text": "❌ Voice message must be non-empty and under 10 MB.",
         }
+    ease_ops = {
+        "update": update_ease_apply_settings_internal,
+        "select_cv": select_ease_apply_cv_internal,
+        "approve": approve_ease_apply_app_internal,
+        "retry": retry_ease_apply_app_internal,
+        "delete": delete_ease_apply_app_internal,
+        "clear": clear_ease_apply_apps_internal,
+    }
     return await handle_whatsapp_voice(
         db=db,
         phone_number=phone_number,
@@ -3340,6 +3631,7 @@ async def whatsapp_incoming_voice(
         run_scan_fn=_run_scan_for_whatsapp_user,
         delete_cv_fn=delete_cv_and_file,
         clear_jobs_fn=clear_user_jobs_and_sync,
+        ease_apply_ops=ease_ops,
     )
 
 
@@ -3419,6 +3711,7 @@ async def whatsapp_cv_upload(
         experience_level=analysis.get("experience_level", "Fresher / Entry-Level"),
         ai_summary=analysis.get("summary", ""),
         ai_search_queries=", ".join(analysis.get("search_queries", [])),
+        structured_analysis=json.dumps(analysis.get("structured_profile") or {}, ensure_ascii=False),
     )
     db.add(cv_obj)
     now_cv_utc = datetime.now(timezone.utc)
@@ -3609,3 +3902,951 @@ def clear_logs(current_user: User = Depends(get_current_user), db: Session = Dep
     deleted = db.query(AgentLog).filter(AgentLog.user_id == current_user.id).delete()
     db.commit()
     return {"deleted": deleted}
+
+
+# =============================================================================
+# EASE APPLY — SETTINGS, STRICT CV GATE, QUEUE, APPROVE, RETRY & AUDIT LOGS
+# =============================================================================
+
+def update_ease_apply_settings_internal(
+    db: Session,
+    user: User,
+    updates: dict,
+) -> dict:
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    data = dict(updates or {})
+
+    # Strict CV Security Gate: 0 CVs blocks enabling or modifying Ease Apply
+    cvs, selected_cv = validate_cv_gate(db, user.id, ea_cfg, require_selected_if_multi=False)
+
+    if "selected_cv_id" in data and data["selected_cv_id"] is not None:
+        cid = int(data["selected_cv_id"])
+        match_cv = next((c for c in cvs if c.id == cid), None)
+        if not match_cv:
+            raise HTTPException(status_code=404, detail="Selected CV not found for your account.")
+        ea_cfg.selected_cv_id = match_cv.id
+        selected_cv = match_cv
+
+    if "mode" in data and data["mode"] is not None:
+        m = str(data["mode"]).strip().lower()
+        if m not in ("approval", "auto"):
+            raise HTTPException(status_code=400, detail="Invalid mode. Allowed values: 'approval' or 'auto'.")
+        ea_cfg.mode = m
+
+    if "daily_cap" in data and data["daily_cap"] is not None:
+        cap = int(data["daily_cap"])
+        if cap < 1 or cap > 100:
+            raise HTTPException(status_code=400, detail="Daily cap must be between 1 and 100.")
+        ea_cfg.daily_cap = cap
+
+    if "use_user_email_enabled" in data and data["use_user_email_enabled"] is not None:
+        ea_cfg.use_user_email_enabled = bool(data["use_user_email_enabled"])
+
+    if "playwright_fallback_enabled" in data and data["playwright_fallback_enabled"] is not None:
+        ea_cfg.playwright_fallback_enabled = bool(data["playwright_fallback_enabled"])
+
+    if "enabled" in data and data["enabled"] is not None:
+        next_en = bool(data["enabled"])
+        if next_en:
+            # Enforce multi-CV selection before enabling Ease Apply
+            if len(cvs) > 1 and selected_cv is None:
+                raise HTTPException(status_code=400, detail=MULTI_CV_REQUIRED_MSG)
+        ea_cfg.enabled = next_en
+
+    db.commit()
+    db.refresh(ea_cfg)
+    bump_user_sync_revision(user.id)
+    return serialize_ease_apply_overview(db, user, ea_cfg)
+
+
+def select_ease_apply_cv_internal(db: Session, user: User, cv_id: int) -> dict:
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    cvs, _ = validate_cv_gate(db, user.id, ea_cfg, require_selected_if_multi=False)
+    target = next((c for c in cvs if c.id == int(cv_id)), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="CV not found for your account.")
+    ea_cfg.selected_cv_id = target.id
+    db.commit()
+    db.refresh(ea_cfg)
+    bump_user_sync_revision(user.id)
+    return serialize_ease_apply_overview(db, user, ea_cfg)
+
+
+async def queue_ease_apply_jobs_internal(
+    db: Session,
+    user: User,
+    job_ids: List[int],
+    cv_id_override: Optional[int] = None,
+) -> dict:
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    cvs, selected_cv = validate_cv_gate(db, user.id, ea_cfg, require_selected_if_multi=(cv_id_override is None))
+    if cv_id_override is not None:
+        chosen = next((c for c in cvs if c.id == int(cv_id_override)), None)
+        if not chosen:
+            raise HTTPException(status_code=404, detail="Selected CV not found.")
+        selected_cv = chosen
+        ea_cfg.selected_cv_id = chosen.id
+        db.commit()
+    if selected_cv is None:
+        raise HTTPException(status_code=400, detail=MULTI_CV_REQUIRED_MSG)
+
+    clean_ids = [int(jid) for jid in (job_ids or []) if jid]
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="Provide at least one job_id to queue.")
+
+    created_rows = []
+    blocked_skipped = 0
+    for jid in clean_ids[:20]:
+        job_obj = db.query(Job).filter(Job.id == jid, Job.user_id == user.id).first()
+        if not job_obj:
+            continue
+        norm_url = normalize_apply_url(job_obj.apply_url)
+        channel, _ = classify_apply_channel(job_obj.apply_url, job_obj.description or "")
+        if channel == "blocked_portal":
+            blocked_skipped += 1
+            if len(clean_ids) == 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{BLOCKED_PORTAL_MSG} Please open the external link manually to apply.",
+                )
+            continue
+
+        dup = find_duplicate_application(db, user.id, norm_url, job_obj.company, job_obj.title)
+        if dup:
+            row = EaseApplyApplication(
+                user_id=user.id,
+                job_id=job_obj.id,
+                normalized_url=norm_url or (job_obj.apply_url or ""),
+                company=job_obj.company,
+                title=job_obj.title,
+                cv_id=selected_cv.id,
+                channel=channel,
+                status="duplicate",
+                retry_count=0,
+                auto_removed=False,
+                error_reason=f"Duplicate of application #{dup.id} ({dup.status}).",
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            created_rows.append(row)
+            continue
+
+        row = EaseApplyApplication(
+            user_id=user.id,
+            job_id=job_obj.id,
+            normalized_url=norm_url or (job_obj.apply_url or ""),
+            company=job_obj.company,
+            title=job_obj.title,
+            cv_id=selected_cv.id,
+            channel=channel,
+            status="pending_approval",
+            retry_count=0,
+            auto_removed=False,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+
+        if bool(ea_cfg.enabled) and ea_cfg.mode == "auto" and bool(ea_cfg.use_user_email_enabled):
+            row = await execute_ease_apply_application(db, user, ea_cfg, row, selected_cv, UPLOAD_DIR)
+        created_rows.append(row)
+
+    if not created_rows and blocked_skipped > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{BLOCKED_PORTAL_MSG} Please open the external link manually to apply.",
+        )
+
+    bump_user_sync_revision(user.id)
+    return {
+        "queued": len(created_rows),
+        "blocked_skipped": blocked_skipped,
+        "applications": [serialize_ease_apply_application(r) for r in created_rows],
+    }
+
+
+async def approve_ease_apply_app_internal(db: Session, user: User, app_id: int) -> dict:
+    ea_cfg = get_or_create_ease_apply_settings(db, user.id)
+    _, selected_cv = validate_cv_gate(db, user.id, ea_cfg, require_selected_if_multi=True)
+    if not bool(ea_cfg.use_user_email_enabled):
+        raise HTTPException(status_code=400, detail=EMAIL_CONSENT_REQUIRED_MSG)
+
+    row = (
+        db.query(EaseApplyApplication)
+        .filter(EaseApplyApplication.id == app_id, EaseApplyApplication.user_id == user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Ease Apply application #{app_id} not found.")
+    if row.status == "sent":
+        raise HTTPException(status_code=400, detail=f"Application #{app_id} was already sent.")
+    if row.channel == "blocked_portal" or row.status == "removed_blocked":
+        row.channel = "blocked_portal"
+        row.status = "removed_blocked"
+        row.auto_removed = True
+        row.error_reason = f"{BLOCKED_PORTAL_MSG} Auto-removed from active queue."
+        db.commit()
+        bump_user_sync_revision(user.id)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot submit #{app_id}: {BLOCKED_PORTAL_MSG} Open the external link manually to apply.",
+        )
+    if int(getattr(row, "retry_count", 0) or 0) >= MAX_EASE_APPLY_RETRIES or row.status == "expired" or bool(getattr(row, "auto_removed", False)):
+        row.status = "expired"
+        row.auto_removed = True
+        db.commit()
+        bump_user_sync_revision(user.id)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Retry limit reached ({MAX_EASE_APPLY_RETRIES}/{MAX_EASE_APPLY_RETRIES}) for application #{app_id}. It was automatically removed from the active retry queue.",
+        )
+
+    cv_use = (
+        db.query(CVProfile).filter(CVProfile.id == row.cv_id, CVProfile.user_id == user.id).first()
+        if row.cv_id
+        else selected_cv
+    ) or selected_cv
+    updated = await execute_ease_apply_application(db, user, ea_cfg, row, cv_use, UPLOAD_DIR)
+    bump_user_sync_revision(user.id)
+    return serialize_ease_apply_application(updated)
+
+
+async def retry_ease_apply_app_internal(db: Session, user: User, app_id: int) -> dict:
+    row = (
+        db.query(EaseApplyApplication)
+        .filter(EaseApplyApplication.id == app_id, EaseApplyApplication.user_id == user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Ease Apply application #{app_id} not found.")
+    if row.channel == "blocked_portal" or row.status == "removed_blocked":
+        row.channel = "blocked_portal"
+        row.status = "removed_blocked"
+        row.auto_removed = True
+        row.error_reason = f"{BLOCKED_PORTAL_MSG} Auto-removed from active retry queue."
+        db.commit()
+        bump_user_sync_revision(user.id)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Retry blocked for #{app_id}: Indeed/LinkedIn jobs cannot be auto-retried (blocked portal). Please apply manually via the link.",
+        )
+    if int(getattr(row, "retry_count", 0) or 0) >= MAX_EASE_APPLY_RETRIES or row.status == "expired" or bool(getattr(row, "auto_removed", False)):
+        row.status = "expired"
+        row.auto_removed = True
+        db.commit()
+        bump_user_sync_revision(user.id)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Retry limit reached ({MAX_EASE_APPLY_RETRIES}/{MAX_EASE_APPLY_RETRIES}) for #{app_id}. Auto-removed from retry queue.",
+        )
+    return await approve_ease_apply_app_internal(db, user, app_id)
+
+
+def delete_ease_apply_app_internal(db: Session, user: User, app_id: int) -> dict:
+    row = (
+        db.query(EaseApplyApplication)
+        .filter(EaseApplyApplication.id == app_id, EaseApplyApplication.user_id == user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Ease Apply application #{app_id} not found.")
+    title = row.title
+    company = row.company
+    db.delete(row)
+    db.commit()
+    bump_user_sync_revision(user.id)
+    return {"ok": True, "deleted_id": app_id, "title": title, "company": company}
+
+
+def clear_ease_apply_apps_internal(
+    db: Session,
+    user: User,
+    scope: str = "failed",
+    confirm: bool = False,
+) -> dict:
+    sc = str(scope or "failed").strip().lower()
+    if sc not in ("failed", "blocked", "all"):
+        raise HTTPException(status_code=400, detail="Invalid scope. Use 'failed', 'blocked', or 'all'.")
+    if sc == "all" and not bool(confirm):
+        raise HTTPException(
+            status_code=400,
+            detail="Confirmation required to clear the entire Ease Apply queue (pass confirm=true).",
+        )
+
+    q = db.query(EaseApplyApplication).filter(EaseApplyApplication.user_id == user.id)
+    if sc == "failed":
+        q = q.filter(EaseApplyApplication.status.in_(("failed", "expired", "needs_cv")))
+    elif sc == "blocked":
+        q = q.filter(
+            (EaseApplyApplication.channel == "blocked_portal")
+            | (EaseApplyApplication.status == "removed_blocked")
+        )
+
+    deleted = q.delete(synchronize_session=False)
+    db.commit()
+    bump_user_sync_revision(user.id)
+    return {"ok": True, "scope": sc, "deleted": int(deleted or 0)}
+
+
+@app.get("/ease-apply")
+def read_ease_apply_overview(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ea_cfg = get_or_create_ease_apply_settings(db, current_user.id)
+    return serialize_ease_apply_overview(db, current_user, ea_cfg)
+
+
+@app.put("/ease-apply/settings")
+def update_ease_apply_settings_route(
+    payload: EaseApplySettingsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return update_ease_apply_settings_internal(
+        db=db,
+        user=current_user,
+        updates=payload.model_dump(exclude_unset=True),
+    )
+
+
+@app.post("/ease-apply/select-cv")
+def select_ease_apply_cv_route(
+    payload: EaseApplySelectCVIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return select_ease_apply_cv_internal(db=db, user=current_user, cv_id=payload.cv_id)
+
+
+@app.post("/ease-apply/queue")
+async def queue_ease_apply_route(
+    payload: EaseApplyQueueIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ids = list(payload.job_ids or [])
+    if payload.job_id and payload.job_id not in ids:
+        ids.insert(0, payload.job_id)
+    return await queue_ease_apply_jobs_internal(
+        db=db,
+        user=current_user,
+        job_ids=ids,
+        cv_id_override=payload.cv_id,
+    )
+
+
+@app.post("/ease-apply/{app_id}/approve", response_model=EaseApplyApplicationOut)
+async def approve_ease_apply_route(
+    app_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return await approve_ease_apply_app_internal(db=db, user=current_user, app_id=app_id)
+
+
+@app.post("/ease-apply/{app_id}/retry", response_model=EaseApplyApplicationOut)
+async def retry_ease_apply_route(
+    app_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return await retry_ease_apply_app_internal(db=db, user=current_user, app_id=app_id)
+
+
+@app.delete("/ease-apply/{app_id}")
+def delete_ease_apply_route(
+    app_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return delete_ease_apply_app_internal(db=db, user=current_user, app_id=app_id)
+
+
+@app.post("/ease-apply/clear")
+def clear_ease_apply_route(
+    payload: EaseApplyClearIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return clear_ease_apply_apps_internal(
+        db=db,
+        user=current_user,
+        scope=payload.scope,
+        confirm=payload.confirm,
+    )
+
+
+@app.get("/ease-apply/logs", response_model=List[EaseApplyApplicationOut])
+def list_ease_apply_logs_route(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(EaseApplyApplication)
+        .filter(EaseApplyApplication.user_id == current_user.id)
+        .order_by(EaseApplyApplication.id.desc())
+        .limit(100)
+        .all()
+    )
+    return [serialize_ease_apply_application(r) for r in rows]
+
+
+# =============================================================================
+# INBOX — DB-BACKED MESSAGES, ALERTS, UPDATES & IDEMPOTENT EVENT SYNC
+# =============================================================================
+
+@app.get("/inbox", response_model=InboxListOut)
+def read_inbox_route(
+    category: Optional[str] = None,
+    q: Optional[str] = None,
+    unread_only: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return list_inbox_messages(
+        db=db,
+        user=current_user,
+        category=category,
+        q=q,
+        unread_only=unread_only,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/inbox/unread-count", response_model=InboxUnreadCountOut)
+def read_inbox_unread_count_route(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    total_any = db.query(InboxMessage.id).filter(InboxMessage.user_id == current_user.id).first()
+    if total_any is None:
+        sync_inbox_events_for_user(db, current_user)
+    counts = get_inbox_counts(db, current_user.id)
+    return {"unread_count": counts["unread"], "counts": counts}
+
+
+@app.post("/inbox/{msg_id}/read", response_model=InboxMessageOut)
+def mark_inbox_message_read_route(
+    msg_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = (
+        db.query(InboxMessage)
+        .filter(
+            InboxMessage.id == msg_id,
+            InboxMessage.user_id == current_user.id,
+            InboxMessage.is_deleted == False,
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Inbox message not found.")
+    row.is_read = True
+    db.commit()
+    db.refresh(row)
+    bump_user_sync_revision(current_user.id)
+    return _serialize_inbox_item(row)
+
+
+@app.post("/inbox/{msg_id}/unread", response_model=InboxMessageOut)
+def mark_inbox_message_unread_route(
+    msg_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = (
+        db.query(InboxMessage)
+        .filter(
+            InboxMessage.id == msg_id,
+            InboxMessage.user_id == current_user.id,
+            InboxMessage.is_deleted == False,
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Inbox message not found.")
+    row.is_read = False
+    db.commit()
+    db.refresh(row)
+    bump_user_sync_revision(current_user.id)
+    return _serialize_inbox_item(row)
+
+
+@app.delete("/inbox/{msg_id}")
+def delete_inbox_message_route(
+    msg_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = (
+        db.query(InboxMessage)
+        .filter(
+            InboxMessage.id == msg_id,
+            InboxMessage.user_id == current_user.id,
+            InboxMessage.is_deleted == False,
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Inbox message not found.")
+    row.is_deleted = True
+    db.commit()
+    bump_user_sync_revision(current_user.id)
+    counts = get_inbox_counts(db, current_user.id)
+    return {"ok": True, "deleted_id": msg_id, "unread_count": counts["unread"], "counts": counts}
+
+
+@app.post("/inbox/sync-events")
+def sync_inbox_events_route(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    res = sync_inbox_events_for_user(db, current_user)
+    if res.get("synced", 0) > 0:
+        bump_user_sync_revision(current_user.id)
+    return res
+
+
+# =========================================
+# SUPPORT EMAIL, LIVE CHAT & NOTIFICATIONS
+# =========================================
+
+def _get_support_email() -> str:
+    return (os.getenv("SUPPORT_EMAIL") or "aliiqbal1125@gmail.com").strip() or "aliiqbal1125@gmail.com"
+
+
+def _notify_admins(db: Session, kind: str, title: str, body: str, related_user_id: Optional[int] = None):
+    admins = db.query(User).filter(User.role == "admin", User.is_active == True).all()
+    for adm in admins:
+        db.add(
+            AppNotification(
+                user_id=adm.id,
+                kind=kind,
+                title=title[:200],
+                body=body[:1000],
+                related_user_id=related_user_id,
+                is_read=False,
+            )
+        )
+    db.commit()
+    for adm in admins:
+        try:
+            bump_user_sync_revision(adm.id)
+        except Exception:
+            pass
+
+
+@app.post("/support/contact")
+def submit_support_contact(
+    payload: SupportContactIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    import html as _html
+    msg_clean = sanitize_inbox_text(payload.message)
+    if len(msg_clean) < 3:
+        raise HTTPException(status_code=400, detail="Please enter a message (at least 3 characters).")
+    cat_clean = sanitize_inbox_text(payload.category or "General")[:80] or "General"
+    subj_clean = sanitize_inbox_text(payload.subject or "")[:160] or f"Support Inquiry ({cat_clean})"
+    support_email = _get_support_email()
+
+    html_body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:20px;border:1px solid #e2e8f0;border-radius:12px;">
+      <h2 style="color:#0B4F35;margin-top:0;">JobHunt AI — Support Request</h2>
+      <p><strong>From:</strong> {_html.escape(current_user.full_name)} ({_html.escape(current_user.email)})</p>
+      <p><strong>Category:</strong> {_html.escape(cat_clean)}</p>
+      <p><strong>Subject:</strong> {_html.escape(subj_clean)}</p>
+      <hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0;" />
+      <p style="white-space:pre-line;color:#1e293b;">{_html.escape(msg_clean)}</p>
+    </div>
+    """
+    sent_ok, provider = send_system_email(
+        db=db,
+        recipient_email=support_email,
+        subject=f"[JobHunt AI Support] {subj_clean}",
+        html_body=html_body,
+        sender_name="JobHunt AI Support",
+    )
+    _notify_admins(
+        db=db,
+        kind="support_ticket",
+        title=f"New Support Request: {subj_clean}",
+        body=f"{current_user.full_name} ({current_user.email}): {msg_clean[:200]}",
+        related_user_id=current_user.id,
+    )
+    return {
+        "ok": True,
+        "email_sent": bool(sent_ok),
+        "provider": provider,
+        "support_email": support_email,
+        "message": (
+            f"Support message sent to {support_email}."
+            if sent_ok
+            else f"Support request saved for {support_email} (email delivery is not configured in local dev)."
+        ),
+    }
+
+
+@app.post("/support/bug-report")
+def submit_bug_report(
+    payload: BugReportIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    import html as _html
+    msg_clean = sanitize_inbox_text(payload.message)
+    if len(msg_clean) < 3:
+        raise HTTPException(status_code=400, detail="Please describe the bug (at least 3 characters).")
+    page_clean = sanitize_inbox_text(payload.page or "Web Workspace")[:120]
+    support_email = _get_support_email()
+
+    html_body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:20px;border:1px solid #fecaca;border-radius:12px;">
+      <h2 style="color:#dc2626;margin-top:0;">JobHunt AI — Bug Report</h2>
+      <p><strong>Reported By:</strong> {_html.escape(current_user.full_name)} ({_html.escape(current_user.email)})</p>
+      <p><strong>Section:</strong> {_html.escape(page_clean)}</p>
+      <hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0;" />
+      <p style="white-space:pre-line;color:#1e293b;">{_html.escape(msg_clean)}</p>
+    </div>
+    """
+    sent_ok, provider = send_system_email(
+        db=db,
+        recipient_email=support_email,
+        subject=f"[JobHunt AI Bug Report] from {current_user.full_name}",
+        html_body=html_body,
+        sender_name="JobHunt AI Bug Tracker",
+    )
+    _notify_admins(
+        db=db,
+        kind="support_ticket",
+        title=f"Bug Report from {current_user.full_name}",
+        body=msg_clean[:240],
+        related_user_id=current_user.id,
+    )
+    return {
+        "ok": True,
+        "email_sent": bool(sent_ok),
+        "provider": provider,
+        "support_email": support_email,
+        "message": (
+            f"Bug report emailed to {support_email}. Thank you for helping improve JobHunt AI!"
+            if sent_ok
+            else f"Bug report saved for {support_email} (email delivery is not configured in local dev)."
+        ),
+    }
+
+
+@app.get("/support/chat", response_model=List[SupportChatMessageOut])
+def get_user_support_chat(
+    mark_read: bool = True,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(SupportChatMessage)
+        .filter(SupportChatMessage.user_id == current_user.id)
+        .order_by(SupportChatMessage.created_at.asc(), SupportChatMessage.id.asc())
+        .limit(200)
+        .all()
+    )
+    if mark_read:
+        dirty = False
+        for r in rows:
+            if r.sender_role == "admin" and not r.is_read_by_user:
+                r.is_read_by_user = True
+                dirty = True
+        unread_notifs = (
+            db.query(AppNotification)
+            .filter(
+                AppNotification.user_id == current_user.id,
+                AppNotification.kind == "support_chat",
+                AppNotification.is_read == False,
+            )
+            .all()
+        )
+        for n in unread_notifs:
+            n.is_read = True
+            dirty = True
+        if dirty:
+            db.commit()
+    return rows
+
+
+@app.post("/support/chat", response_model=SupportChatMessageOut)
+def send_user_support_chat(
+    payload: SupportChatSendIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cleaned = sanitize_inbox_text(payload.message)
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+    msg = SupportChatMessage(
+        user_id=current_user.id,
+        sender_role="user",
+        sender_name=current_user.full_name,
+        message_text=cleaned[:2000],
+        is_read_by_user=True,
+        is_read_by_admin=False,
+    )
+    db.add(msg)
+    db.commit()
+    db.refresh(msg)
+
+    _notify_admins(
+        db=db,
+        kind="support_chat",
+        title="A user wants to chat with you",
+        body=f"{current_user.full_name} ({current_user.email}): {cleaned[:160]}",
+        related_user_id=current_user.id,
+    )
+    return msg
+
+
+@app.get("/admin/support/chats", response_model=List[AdminChatThreadOut])
+def admin_list_support_chats(
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(SupportChatMessage)
+        .order_by(SupportChatMessage.created_at.desc(), SupportChatMessage.id.desc())
+        .all()
+    )
+    by_user: dict[int, dict] = {}
+    for r in rows:
+        entry = by_user.get(r.user_id)
+        if not entry:
+            by_user[r.user_id] = {
+                "user_id": r.user_id,
+                "last_message": r.message_text,
+                "last_sender_role": r.sender_role,
+                "last_message_at": r.created_at,
+                "unread_count": 1 if (r.sender_role == "user" and not r.is_read_by_admin) else 0,
+                "total_messages": 1,
+            }
+        else:
+            entry["total_messages"] += 1
+            if r.sender_role == "user" and not r.is_read_by_admin:
+                entry["unread_count"] += 1
+
+    if not by_user:
+        return []
+
+    users_map = {
+        u.id: u
+        for u in db.query(User).filter(User.id.in_(list(by_user.keys()))).all()
+    }
+    threads = []
+    for uid, data in by_user.items():
+        u = users_map.get(uid)
+        threads.append(
+            AdminChatThreadOut(
+                user_id=uid,
+                user_name=u.full_name if u else f"User #{uid}",
+                user_email=u.email if u else "",
+                last_message=data["last_message"],
+                last_sender_role=data["last_sender_role"],
+                last_message_at=data["last_message_at"],
+                unread_count=data["unread_count"],
+                total_messages=data["total_messages"],
+            )
+        )
+    threads.sort(
+        key=lambda t: (t.unread_count > 0, t.last_message_at or datetime.min.replace(tzinfo=timezone.utc)),
+        reverse=True,
+    )
+    return threads
+
+
+@app.get("/admin/support/chats/{target_user_id}", response_model=List[SupportChatMessageOut])
+def admin_get_user_chat_thread(
+    target_user_id: int,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(SupportChatMessage)
+        .filter(SupportChatMessage.user_id == target_user_id)
+        .order_by(SupportChatMessage.created_at.asc(), SupportChatMessage.id.asc())
+        .limit(250)
+        .all()
+    )
+    dirty = False
+    for r in rows:
+        if r.sender_role == "user" and not r.is_read_by_admin:
+            r.is_read_by_admin = True
+            dirty = True
+    notifs = (
+        db.query(AppNotification)
+        .filter(
+            AppNotification.user_id == admin_user.id,
+            AppNotification.kind == "support_chat",
+            AppNotification.related_user_id == target_user_id,
+            AppNotification.is_read == False,
+        )
+        .all()
+    )
+    for n in notifs:
+        n.is_read = True
+        dirty = True
+    if dirty:
+        db.commit()
+    return rows
+
+
+@app.post("/admin/support/chats/{target_user_id}", response_model=SupportChatMessageOut)
+def admin_reply_support_chat(
+    target_user_id: int,
+    payload: SupportChatSendIn,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    target_user = db.query(User).filter(User.id == target_user_id).first()
+    if not target_user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    cleaned = sanitize_inbox_text(payload.message)
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Reply message cannot be empty.")
+
+    msg = SupportChatMessage(
+        user_id=target_user_id,
+        sender_role="admin",
+        sender_name=admin_user.full_name or "JobHunt AI Support",
+        message_text=cleaned[:2000],
+        is_read_by_user=False,
+        is_read_by_admin=True,
+    )
+    db.add(msg)
+    db.add(
+        AppNotification(
+            user_id=target_user_id,
+            kind="support_chat",
+            title="Support replied to your chat",
+            body=cleaned[:200],
+            related_user_id=admin_user.id,
+            is_read=False,
+        )
+    )
+    db.commit()
+    db.refresh(msg)
+    try:
+        bump_user_sync_revision(target_user_id)
+    except Exception:
+        pass
+    return msg
+
+
+@app.get("/notifications")
+def list_in_app_notifications(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    app_notifs = (
+        db.query(AppNotification)
+        .filter(AppNotification.user_id == current_user.id)
+        .order_by(AppNotification.created_at.desc(), AppNotification.id.desc())
+        .limit(30)
+        .all()
+    )
+    inbox_rows = (
+        db.query(InboxMessage)
+        .filter(
+            InboxMessage.user_id == current_user.id,
+            InboxMessage.is_deleted == False,
+        )
+        .order_by(InboxMessage.created_at.desc(), InboxMessage.id.desc())
+        .limit(15)
+        .all()
+    )
+
+    combined = []
+    for n in app_notifs:
+        combined.append(
+            {
+                "id": n.id,
+                "source_type": "notification",
+                "kind": n.kind,
+                "title": n.title,
+                "body": n.body,
+                "related_user_id": n.related_user_id,
+                "is_read": bool(n.is_read),
+                "created_at": n.created_at.isoformat() if n.created_at else None,
+            }
+        )
+    for m in inbox_rows:
+        combined.append(
+            {
+                "id": m.id,
+                "source_type": "inbox",
+                "kind": "job" if m.category == "alert" else "update",
+                "title": f"{m.sender_name}: {m.subject}",
+                "body": (m.body_text or "")[:140],
+                "related_user_id": None,
+                "is_read": bool(m.is_read),
+                "created_at": m.created_at.isoformat() if m.created_at else None,
+            }
+        )
+    combined.sort(key=lambda item: item["created_at"] or "", reverse=True)
+    unread_notif_count = (
+        db.query(AppNotification)
+        .filter(AppNotification.user_id == current_user.id, AppNotification.is_read == False)
+        .count()
+    )
+    unread_inbox_count = (
+        db.query(InboxMessage)
+        .filter(
+            InboxMessage.user_id == current_user.id,
+            InboxMessage.is_deleted == False,
+            InboxMessage.is_read == False,
+        )
+        .count()
+    )
+    return {
+        "items": combined[:35],
+        "unread_count": unread_notif_count + unread_inbox_count,
+        "unread_support_count": unread_notif_count,
+        "unread_inbox_count": unread_inbox_count,
+    }
+
+
+@app.post("/notifications/{notif_id}/read")
+def mark_app_notification_read(
+    notif_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = (
+        db.query(AppNotification)
+        .filter(AppNotification.id == notif_id, AppNotification.user_id == current_user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+    row.is_read = True
+    db.commit()
+    return {"ok": True, "id": notif_id}
+
+
+@app.post("/notifications/read-all")
+def mark_all_notifications_read(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db.query(AppNotification).filter(
+        AppNotification.user_id == current_user.id,
+        AppNotification.is_read == False,
+    ).update({"is_read": True}, synchronize_session=False)
+    db.query(InboxMessage).filter(
+        InboxMessage.user_id == current_user.id,
+        InboxMessage.is_deleted == False,
+        InboxMessage.is_read == False,
+    ).update({"is_read": True}, synchronize_session=False)
+    db.commit()
+    return {"ok": True}
