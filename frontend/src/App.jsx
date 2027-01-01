@@ -1026,7 +1026,7 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState("");
 
   const [cvName, setCvName] = useState("");
-  const [targetRole, setTargetRole] = useState("Software Quality Assurance / IT");
+  const [targetRole, setTargetRole] = useState("");
   const [cvFile, setCvFile] = useState(null);
   const [uploading, setUploading] = useState(false);
 
@@ -2296,6 +2296,10 @@ export default function App() {
 
   const handleUploadCV = async (e) => {
     e.preventDefault();
+    if (cvs.length >= 4) {
+      showToast("error", "Maximum 4 CVs allowed per account. Please delete an existing CV first.");
+      return;
+    }
     if (!cvFile || !cvName.trim()) {
       showToast("error", "Please enter a profile label and select a PDF, DOCX, or TXT file.");
       return;
@@ -2307,11 +2311,12 @@ export default function App() {
     }, 650);
     try {
       const fd = new FormData();
-      fd.append("name", cvName);
-      fd.append("target_role", targetRole);
+      fd.append("name", cvName.trim());
+      fd.append("target_role", targetRole.trim() || "General");
       fd.append("file", cvFile);
       const createdCv = await uploadCV(fd);
       setCvName("");
+      setTargetRole("");
       setCvFile(null);
       if (cvFileInputRef.current) {
         cvFileInputRef.current.value = "";
@@ -3742,7 +3747,7 @@ export default function App() {
       ? [{ id: "admin", label: "Admin Portal", icon: Shield, accent: "amber" }]
       : []),
     { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-    { id: "cvs", label: "Upload CV", icon: Upload, badge: cvs.length },
+    { id: "cvs", label: "Upload CV", headerTitle: "CV Section", icon: Upload, badge: cvs.length },
     { id: "jobs", label: "Job List", icon: Search, badge: jobs.length },
     { id: "ease-apply", label: "Ease Apply", icon: Zap, locked: true },
     { id: "analytics", label: "Analytics", icon: BarChart3 },
@@ -3761,7 +3766,10 @@ export default function App() {
 
   const activeNavMeta = navItems.find((item) => item.id === activeTab) || {
     label: "Dashboard",
+    icon: LayoutDashboard,
   };
+  const activeSectionTitle = activeNavMeta.headerTitle || activeNavMeta.label || "Dashboard";
+  const ActiveSectionIcon = activeNavMeta.icon || LayoutDashboard;
   const topDashboardJobs = [...jobs]
     .sort((a, b) => (b.match_score || 0) - (a.match_score || 0))
     .slice(0, 4);
@@ -3950,8 +3958,13 @@ export default function App() {
               </button>
               <div className="hidden lg:flex items-center gap-2.5 min-w-0">
                 <h1 className="text-lg font-extrabold tracking-tight text-slate-900 truncate">
-                  {activeNavMeta.label}
+                  {activeSectionTitle}
                 </h1>
+                {activeTab === "cvs" && (
+                  <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-emerald-50 text-[#0B4F35] border border-emerald-200 shrink-0">
+                    {cvs.length}/4 CVs
+                  </span>
+                )}
                 {isAdminUser && (
                   <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
                     Admin
@@ -4092,6 +4105,33 @@ export default function App() {
                 <Menu size={18} />
               </button>
             </div>
+          </div>
+
+          {/* MOBILE ACTIVE SECTION INDICATOR BAR (< lg — Clearly highlights Dashboard, CV Section, etc.) */}
+          <div className="lg:hidden border-t border-slate-200/80 bg-slate-50/90 px-3 sm:px-6 py-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B4F35] text-white text-xs font-extrabold tracking-tight shadow-2xs shrink-0 max-w-full">
+                <ActiveSectionIcon size={13} className="text-emerald-200 shrink-0" />
+                <span className="truncate">{activeSectionTitle}</span>
+              </span>
+              {activeTab === "cvs" && (
+                <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-50 text-[#0B4F35] border border-emerald-200 shrink-0">
+                  {cvs.length}/4 CVs
+                </span>
+              )}
+              {isAdminUser && (
+                <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200 shrink-0">
+                  Admin
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="text-[11px] font-bold text-slate-600 hover:text-[#0B4F35] px-2 py-1 rounded-lg bg-white border border-slate-200 transition cursor-pointer shrink-0"
+            >
+              Switch Section
+            </button>
           </div>
         </header>
 

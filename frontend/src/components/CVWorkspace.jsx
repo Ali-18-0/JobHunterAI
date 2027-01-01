@@ -209,6 +209,8 @@ function ScoreRing({ score = 0, label = "GOOD PROFILE" }) {
   );
 }
 
+const MAX_CVS = 4;
+
 export default function CVWorkspace({
   cvs = [],
   settings = null,
@@ -299,10 +301,6 @@ export default function CVWorkspace({
   const handleFilePicked = (file) => {
     if (!file) return;
     setCvFile(file);
-    if (!cvName.trim()) {
-      const base = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
-      if (base) setCvName(base.slice(0, 80));
-    }
   };
 
   const handleDrop = (e) => {
@@ -342,6 +340,13 @@ export default function CVWorkspace({
     }
   };
 
+  const isCvLimitReached = cvs.length >= MAX_CVS;
+  const selectedCvIndex = useMemo(() => {
+    if (!selectedCv) return 0;
+    const idx = cvs.findIndex((c) => c.id === selectedCv.id);
+    return idx >= 0 ? idx : 0;
+  }, [cvs, selectedCv]);
+
   const renderUploadCard = (compact = true) => (
     <form
       ref={uploadFormRef}
@@ -349,15 +354,17 @@ export default function CVWorkspace({
       className="bg-white rounded-2xl border border-slate-200/90 shadow-[0_1px_4px_rgba(15,23,42,0.05)] p-4 sm:p-5 space-y-3.5"
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <div className="w-8 h-8 rounded-xl bg-indigo-50 text-[#5B4CE6] flex items-center justify-center shrink-0">
             <Upload size={16} />
           </div>
-          <div>
-            <h3 className="text-sm font-extrabold text-slate-900">
-              {cvs.length > 0 ? "Upload / Replace CV" : "Upload Your First CV"}
+          <div className="min-w-0">
+            <h3 className="text-sm font-extrabold text-slate-900 truncate">
+              Upload CV
             </h3>
-            <p className="text-[11px] text-slate-500">PDF, DOCX, or TXT supported</p>
+            <p className="text-[11px] text-slate-500">
+              PDF, DOCX, or TXT • {cvs.length}/{MAX_CVS} CVs
+            </p>
           </div>
         </div>
         {settings?.ai_enabled && (
@@ -367,38 +374,62 @@ export default function CVWorkspace({
         )}
       </div>
 
+      {isCvLimitReached && (
+        <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2.5 flex items-start gap-2 text-xs text-amber-900">
+          <AlertCircle size={14} className="text-amber-600 shrink-0 mt-0.5" />
+          <p className="font-semibold leading-snug">
+            Maximum {MAX_CVS} CVs uploaded ({cvs.length}/{MAX_CVS}). Delete an existing CV first to upload a new one.
+          </p>
+        </div>
+      )}
+
       {/* Clean Dropzone */}
       <div
         onDragOver={(e) => {
+          if (isCvLimitReached) return;
           e.preventDefault();
           setDragActive(true);
         }}
         onDragLeave={() => setDragActive(false)}
-        onDrop={handleDrop}
-        onClick={() => !uploading && cvFileInputRef?.current?.click()}
-        className={`rounded-xl border-2 border-dashed p-3.5 text-center transition cursor-pointer ${
-          dragActive
-            ? "border-[#5B4CE6] bg-indigo-50/70"
+        onDrop={(e) => {
+          if (isCvLimitReached) {
+            e.preventDefault();
+            return;
+          }
+          handleDrop(e);
+        }}
+        onClick={() => !uploading && !isCvLimitReached && cvFileInputRef?.current?.click()}
+        className={`rounded-xl border-2 border-dashed p-3.5 text-center transition ${
+          isCvLimitReached
+            ? "border-slate-200 bg-slate-100/70 opacity-60 cursor-not-allowed"
+            : dragActive
+            ? "border-[#5B4CE6] bg-indigo-50/70 cursor-pointer"
             : cvFile
-            ? "border-emerald-300 bg-emerald-50/50"
-            : "border-slate-200 hover:border-indigo-300 bg-slate-50/70"
+            ? "border-emerald-300 bg-emerald-50/50 cursor-pointer"
+            : "border-slate-200 hover:border-indigo-300 bg-slate-50/70 cursor-pointer"
         }`}
       >
         <input
           ref={cvFileInputRef}
           type="file"
           accept=".pdf,.docx,.txt"
-          disabled={uploading}
+          disabled={uploading || isCvLimitReached}
           onChange={(e) => handleFilePicked(e.target.files?.[0] || null)}
           className="hidden"
         />
         <div className="flex flex-col items-center gap-1">
           <FileText size={20} className={cvFile ? "text-emerald-600" : "text-[#5B4CE6]"} />
           <p className="text-xs font-bold text-slate-800 truncate max-w-full px-1">
-            {cvFile ? cvFile.name : "Drop PDF, DOCX, or TXT here, or browse"}
+            {isCvLimitReached
+              ? "Maximum 4 CVs reached"
+              : cvFile
+              ? cvFile.name
+              : "Drop PDF, DOCX, or TXT here, or browse"}
           </p>
           <p className="text-[11px] text-slate-500">
-            {cvFile
+            {isCvLimitReached
+              ? "Remove any CV to free a slot"
+              : cvFile
               ? `${(cvFile.size / 1024).toFixed(1)} KB ready to parse`
               : "Extracts A–Z skills, experience, projects & ATS score"}
           </p>
@@ -412,10 +443,11 @@ export default function CVWorkspace({
           </label>
           <input
             type="text"
-            placeholder="e.g. Senior Backend Resume"
+            autoComplete="off"
             value={cvName}
+            disabled={isCvLimitReached}
             onChange={(e) => setCvName(e.target.value)}
-            className="w-full border border-slate-200 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#5B4CE6]/30 focus:border-[#5B4CE6]"
+            className="w-full border border-slate-200 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#5B4CE6]/30 focus:border-[#5B4CE6] disabled:opacity-60 disabled:cursor-not-allowed"
             required
           />
         </div>
@@ -425,21 +457,26 @@ export default function CVWorkspace({
           </label>
           <input
             type="text"
-            placeholder="e.g. Software Engineering / SQA"
+            autoComplete="off"
             value={targetRole}
+            disabled={isCvLimitReached}
             onChange={(e) => setTargetRole(e.target.value)}
-            className="w-full border border-slate-200 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#5B4CE6]/30 focus:border-[#5B4CE6]"
+            className="w-full border border-slate-200 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#5B4CE6]/30 focus:border-[#5B4CE6] disabled:opacity-60 disabled:cursor-not-allowed"
           />
         </div>
       </div>
 
       <button
         type="submit"
-        disabled={uploading}
-        className="w-full inline-flex items-center justify-center gap-2 bg-[#5B4CE6] hover:bg-[#4B3CD6] disabled:opacity-60 text-white py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer"
+        disabled={uploading || isCvLimitReached}
+        className="w-full inline-flex items-center justify-center gap-2 bg-[#5B4CE6] hover:bg-[#4B3CD6] disabled:opacity-60 disabled:cursor-not-allowed text-white py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer"
       >
         {uploading ? <RefreshCw size={15} className="animate-spin" /> : <Upload size={15} />}
-        {uploading ? uploadStage || "Analyzing CV..." : "Upload & Analyze CV"}
+        {isCvLimitReached
+          ? `Max ${MAX_CVS} CVs Reached (${cvs.length}/${MAX_CVS})`
+          : uploading
+          ? uploadStage || "Analyzing CV..."
+          : "Upload CV"}
       </button>
     </form>
   );
@@ -509,12 +546,75 @@ export default function CVWorkspace({
 
   return (
     <div className="bg-white/75 backdrop-blur-md rounded-3xl border border-white/95 shadow-[0_4px_24px_rgba(15,23,42,0.06)] p-3 sm:p-4 lg:p-5 space-y-4 pb-6">
+      {/* ================= MULTI-CV TOP SWITCHER BAR (Shown ONLY when 2–4 CVs are uploaded) ================= */}
+      {cvs.length >= 2 && (
+        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-[0_1px_4px_rgba(15,23,42,0.05)] px-3.5 py-3 sm:px-5 sm:py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center justify-between sm:justify-start gap-2">
+            <div className="flex items-center gap-2">
+              <span className="w-7 h-7 rounded-lg bg-emerald-50 text-[#0B4F35] border border-emerald-200 flex items-center justify-center shrink-0">
+                <FileText size={14} />
+              </span>
+              <span className="text-xs sm:text-sm font-extrabold text-slate-900">
+                Switch Uploaded CV
+              </span>
+            </div>
+            <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
+              {cvs.length} / {MAX_CVS} CVs
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {cvs.slice(0, MAX_CVS).map((cv, idx) => {
+              const isSelected = cv.id === selectedCv.id;
+              return (
+                <button
+                  key={cv.id}
+                  type="button"
+                  onClick={() => setSelectedCvId(cv.id)}
+                  title={`${cv.name} (${cv.filename})`}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-extrabold border transition cursor-pointer ${
+                    isSelected
+                      ? "bg-[#0B4F35] text-white border-[#0B4F35] shadow-xs"
+                      : "bg-slate-50 hover:bg-emerald-50 text-slate-700 hover:text-[#0B4F35] border-slate-200 hover:border-emerald-300"
+                  }`}
+                >
+                  <span>CV {idx + 1}</span>
+                  <span
+                    className={`hidden sm:inline text-[11px] font-semibold truncate max-w-[120px] ${
+                      isSelected ? "text-emerald-100" : "text-slate-400"
+                    }`}
+                  >
+                    • {cv.name}
+                  </span>
+                  {cv.is_active && (
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        isSelected ? "bg-emerald-300" : "bg-emerald-500"
+                      }`}
+                      title="Active Primary CV"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* ================= ROW 1: TOP CV HEADER & QUICK META FRAME ================= */}
       <div className="bg-white rounded-2xl border border-slate-200/90 shadow-[0_1px_4px_rgba(15,23,42,0.05)] px-4 py-4 sm:px-6 sm:py-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-2 min-w-0">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
-              <span>CV Profiles</span>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-slate-400">
+              <span className="font-bold text-slate-600">CV Section</span>
+              {cvs.length >= 2 && (
+                <>
+                  <span>/</span>
+                  <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 text-[#0B4F35] border border-emerald-200 font-extrabold">
+                    CV {selectedCvIndex + 1}
+                  </span>
+                </>
+              )}
               <span>/</span>
               <span className="text-slate-600 truncate max-w-[220px]">{selectedCv.name}</span>
               <span>/</span>
@@ -584,9 +684,10 @@ export default function CVWorkspace({
             <button
               type="button"
               onClick={scrollToUpload}
-              className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 sm:py-2 rounded-xl bg-[#5B4CE6] hover:bg-[#4B3CD6] text-white text-xs font-bold shadow-xs transition cursor-pointer"
+              disabled={isCvLimitReached}
+              className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 sm:py-2 rounded-xl bg-[#5B4CE6] hover:bg-[#4B3CD6] disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-bold shadow-xs transition cursor-pointer"
             >
-              <Upload size={14} /> Upload / Replace CV
+              <Upload size={14} /> {isCvLimitReached ? `Max ${MAX_CVS} CVs Reached` : "Upload CV"}
             </button>
             <button
               type="button"
@@ -1134,11 +1235,11 @@ export default function CVWorkspace({
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-extrabold text-slate-900">Your Uploaded CVs</h3>
               <span className="text-[11px] font-bold text-[#5B4CE6]">
-                {cvs.length} {cvs.length === 1 ? "file" : "files"}
+                {cvs.length} / {MAX_CVS} {cvs.length === 1 ? "file" : "files"}
               </span>
             </div>
             <div className="space-y-2">
-              {cvs.map((cv) => {
+              {cvs.map((cv, idx) => {
                 const isViewed = cv.id === selectedCv.id;
                 const cvScore = Number(cv?.structured_profile?.ats_score || 0);
                 const isEaPicked = easeApplyCvId === cv.id;
@@ -1161,11 +1262,16 @@ export default function CVWorkspace({
                             : "bg-indigo-100 text-[#5B4CE6]"
                         }`}
                       >
-                        {getInitials(cv.name)}
+                        {cvs.length >= 2 ? `CV${idx + 1}` : getInitials(cv.name)}
                       </div>
                       <div className="min-w-0">
                         <p className="text-xs font-bold text-slate-900 truncate flex items-center gap-1">
-                          {cv.name}
+                          {cvs.length >= 2 && (
+                            <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded bg-emerald-50 text-[#0B4F35] border border-emerald-200 shrink-0">
+                              CV {idx + 1}
+                            </span>
+                          )}
+                          <span className="truncate">{cv.name}</span>
                           {cv.is_active && (
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" title="Active CV" />
                           )}

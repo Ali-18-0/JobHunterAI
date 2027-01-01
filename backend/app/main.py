@@ -2900,6 +2900,9 @@ def list_cvs(current_user: User = Depends(get_current_user), db: Session = Depen
     return [_serialize_cv(r) for r in rows]
 
 
+MAX_CVS_PER_USER = 4
+
+
 @app.post("/cvs", response_model=CVOut)
 @app.post("/cvs/upload", response_model=CVOut)
 async def upload_cv(
@@ -2909,6 +2912,13 @@ async def upload_cv(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    existing_cv_count = db.query(CVProfile).filter(CVProfile.user_id == current_user.id).count()
+    if existing_cv_count >= MAX_CVS_PER_USER:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {MAX_CVS_PER_USER} CVs allowed per account. Please delete an existing CV before uploading a new one.",
+        )
+
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in [".pdf", ".docx", ".txt"]:
         raise HTTPException(status_code=400, detail="Only PDF, DOCX, and TXT files are supported.")
@@ -3647,6 +3657,14 @@ async def whatsapp_cv_upload(
     user = find_active_user_by_whatsapp(db, phone_number)
     if not user or not bool(user.whatsapp_alerts_enabled):
         return {"ok": True, "ignored": True, "reply_text": None}
+
+    existing_cv_count = db.query(CVProfile).filter(CVProfile.user_id == user.id).count()
+    if existing_cv_count >= MAX_CVS_PER_USER:
+        return {
+            "ok": True,
+            "ignored": False,
+            "reply_text": f"❌ Maximum {MAX_CVS_PER_USER} CVs allowed per account. Please delete an existing CV first before uploading a new one.",
+        }
 
     orig_filename = os.path.basename(file.filename or "resume.pdf")
     ext = os.path.splitext(orig_filename)[1].lower()
